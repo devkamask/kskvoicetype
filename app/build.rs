@@ -16,11 +16,40 @@ fn main() {
         .expect("stage the microphone ICO");
     fs::copy("assets/app.manifest", out.join("app.manifest"))
         .expect("stage the application manifest");
+    let major = env!("CARGO_PKG_VERSION_MAJOR");
+    let minor = env!("CARGO_PKG_VERSION_MINOR");
+    let patch = env!("CARGO_PKG_VERSION_PATCH");
+    let version = env!("CARGO_PKG_VERSION");
     fs::write(
         out.join("app.rc"),
-        "1 ICON \"microphone.ico\"\n1 24 \"app.manifest\"\n",
+        format!(
+            r#"1 ICON "microphone.ico"
+1 24 "app.manifest"
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "KskVoiceType"
+            VALUE "FileVersion", "{version}"
+            VALUE "ProductName", "KskVoiceType"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+        ),
     )
-    .expect("write the resource script");
+    .expect("write the application resources");
     let resource = out.join("app.res");
     let status = Command::new(resource_compiler())
         .current_dir(&out)
