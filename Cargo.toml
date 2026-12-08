@@ -1,0 +1,34 @@
+[workspace]
+members = ["app", "windows-stand"]
+default-members = ["."]
+exclude = [".local/tinyasr"]
+resolver = "3"
+
+[package]
+name = "asr-wav"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "asr-wav"
+
+[[bin]]
+name = "asr-mic"
+path = "src/bin/asr-mic/main.rs"
+
+[dependencies]
+hound = "3.5.1"
+# scripts/prepare.ps1 checks out the pinned revision with its matching weights.
+tinyasr = { path = ".local/tinyasr" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

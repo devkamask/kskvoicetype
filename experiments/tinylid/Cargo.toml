@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "asr-lid-wav"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+asr-wav = { path = "../.." }
+hound = "3.5.1"
+tinyasr = { path = "../../.local/tinyasr" }
+tinylid = { path = "../../.local/tinylid-dc720ee2289ff0cbf5959a888294be1b928ac072" }
