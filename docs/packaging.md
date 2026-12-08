@@ -9,7 +9,7 @@
 cargo fetch --locked --target x86_64-pc-windows-msvc
 ```
 
-Перейди на нужный коммит с чистым рабочим деревом и запусти упаковку. Передай свой путь к `ISCC.exe`.
+Перейди на нужный коммит, убедись, что в отслеживаемых файлах нет незакоммиченных правок, и запусти упаковку. Передай свой путь к `ISCC.exe`.
 
 ```powershell
 .\scripts\package.ps1 -Iscc "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -19,7 +19,7 @@ cargo fetch --locked --target x86_64-pc-windows-msvc
 
 ## Сборка приложения из вложенного архива
 
-Распакуй `KskVoiceType-sources.tar.gz` в пустой каталог и открой в нём PowerShell. `BUILD-INFO.txt` содержит коммиты, версии инструментов и суммы моделей. Cargo использует вложенные исходники tinyasr и `vendor/`.
+Распакуй `KskVoiceType-sources.tar.gz` в пустой каталог и открой в нём PowerShell. `BUILD-INFO.txt` содержит коммиты, версию Rust и суммы моделей. Cargo использует вложенные исходники tinyasr и `vendor/`.
 
 ```powershell
 $env:RUSTFLAGS = '-C target-feature=+crt-static'

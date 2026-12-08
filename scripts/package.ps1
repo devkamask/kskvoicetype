@@ -23,8 +23,8 @@ function Invoke-Checked($executable) {
     }
 }
 
-if (Invoke-Checked git -C $root status --porcelain) {
-    throw 'Commit project changes before building the installer.'
+if (Invoke-Checked git -C $root status --porcelain --untracked-files=no) {
+    throw 'Commit changes to tracked project files before building the installer.'
 }
 $commit = Invoke-Checked git -C $root rev-parse HEAD
 if ((Invoke-Checked git -C $tinyasr rev-parse HEAD) -ne $expectedTinyasr) {
@@ -80,7 +80,6 @@ try {
         "tinyasr commit: $expectedTinyasr"
         "Target: $target"
         (Invoke-Checked rustc --version)
-        "Inno Setup: $((Get-Item -LiteralPath $Iscc).VersionInfo.ProductVersion)"
         'Installed model SHA-256:'
         foreach ($name in $modelHashes.Keys) { "$($modelHashes[$name])  $name" }
     ) | Set-Content -Path BUILD-INFO.txt -Encoding ascii
