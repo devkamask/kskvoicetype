@@ -107,6 +107,6 @@ foreach ($name in $modelHashes.Keys) {
     Copy-Item -LiteralPath (Join-Path $root ".local/models/$name") -Destination "$payload/models"
 }
 Invoke-Checked $Iscc "/DAppVersion=$version" "/DNumericVersion=$numericVersion" "/DPayloadDir=$payload" "/DArtifactDir=$output" "$source/packaging/KskVoiceType.iss"
-$installer = Get-Item -LiteralPath "$output/KskVoiceType-$version-Setup-x64.exe"
+$installer = Get-Item -LiteralPath "$output/KskVoiceType-$version-Setup-Win10-11-x64.exe"
 $installer | Select-Object FullName, Length
 Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256

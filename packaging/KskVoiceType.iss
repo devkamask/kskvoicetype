@@ -8,7 +8,7 @@ CloseApplications=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
-MinVersion=10.0.22000
+MinVersion=10.0.19045
 DefaultDirName={localappdata}\Programs\KskVoiceType
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -20,7 +20,7 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 OutputDir={#ArtifactDir}
-OutputBaseFilename=KskVoiceType-{#AppVersion}-Setup-x64
+OutputBaseFilename=KskVoiceType-{#AppVersion}-Setup-Win10-11-x64
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
