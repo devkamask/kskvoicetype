@@ -86,6 +86,7 @@ pub struct Geometry {
 }
 
 pub enum Command {
+    WarmFocus(usize),
     Locate(u64, Origin, Arc<AtomicBool>),
     Deliver(u64, String, Arc<AtomicBool>),
     Forget(u64),
@@ -101,6 +102,15 @@ pub fn spawn(events: Sender<Event>) -> std::io::Result<(Sender<Command>, JoinHan
             let mut snapshot = None;
             for command in commands {
                 match command {
+                    Command::WarmFocus(window) => {
+                        if let Some(automation) = automation.as_ref()
+                            && unsafe { GetForegroundWindow() } == HWND(window as _)
+                        {
+                            // The accessibility provider can initialize on the first query.
+                            // Only Locate captures the field used for insertion.
+                            let _ = unsafe { automation.GetFocusedElement() };
+                        }
+                    }
                     Command::Locate(id, origin, invalidated) => {
                         let element = focused_element(automation.as_ref(), origin);
                         let target = element

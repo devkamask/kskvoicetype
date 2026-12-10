@@ -502,6 +502,9 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
     let (sender, events) = mpsc::channel();
     let (recorder, recognition_worker) = recognition::spawn(sender.clone())?;
     let (editor, editor_worker) = editor::spawn(sender)?;
+    let _ = editor.send(editor::Command::WarmFocus(
+        unsafe { GetForegroundWindow() }.0 as usize,
+    ));
     APP.with(|cell| {
         cell.replace(Some(App {
             draft,
@@ -586,8 +589,8 @@ fn event_hook(event: u32) -> windows::core::Result<Hook> {
 
 unsafe extern "system" fn focus_changed(
     _: HWINEVENTHOOK,
-    _: u32,
-    _: HWND,
+    event: u32,
+    hwnd: HWND,
     _: i32,
     _: i32,
     _: u32,
@@ -597,10 +600,15 @@ unsafe extern "system" fn focus_changed(
     APP.with(|cell| {
         if let Ok(app) = cell.try_borrow()
             && let Some(app) = app.as_ref()
-            && let Some(session) = app.session.as_ref()
-            && now.wrapping_sub(time) <= now.wrapping_sub(session.input_time)
         {
-            app.invalidate();
+            if let Some(session) = app.session.as_ref()
+                && now.wrapping_sub(time) <= now.wrapping_sub(session.input_time)
+            {
+                app.invalidate();
+            }
+            if event == EVENT_SYSTEM_FOREGROUND {
+                let _ = app.editor.send(editor::Command::WarmFocus(hwnd.0 as usize));
+            }
         }
     });
 }
