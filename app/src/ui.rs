@@ -537,7 +537,7 @@ fn event_hook(event: u32) -> windows::core::Result<Hook> {
             Some(focus_changed),
             0,
             0,
-            WINEVENT_OUTOFCONTEXT,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
     if hook.is_invalid() {

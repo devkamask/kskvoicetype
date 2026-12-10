@@ -7,30 +7,18 @@ use std::{
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{HWND, POINT, RECT},
         Graphics::Gdi::ClientToScreen,
-        System::{
-            Com::*,
-            Ole::*,
-            Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
-            },
-        },
-        UI::{
-            Accessibility::*, Controls::EM_REPLACESEL, Input::KeyboardAndMouse::*,
-            WindowsAndMessaging::*,
-        },
+        System::{Com::*, Ole::*, Variant::VT_BOOL},
+        UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, PWSTR},
+    core::BOOL,
 };
-use windows_stand::target::{Target, send_text};
-
-const CHUNK_CHARS: usize = 64;
+use windows_stand::target::send_text;
 
 #[derive(Clone, Copy)]
 pub struct Origin {
@@ -42,17 +30,11 @@ pub struct Origin {
 impl Origin {
     pub fn capture() -> Self {
         let window = unsafe { GetForegroundWindow() };
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let valid = unsafe { GetGUIThreadInfo(0, &mut info).is_ok() && info.hwndActive == window };
+        let info = foreground_info(window).unwrap_or_default();
         Self {
             window: window.0 as usize,
-            focus: valid
-                .then_some(info.hwndFocus.0 as usize)
-                .filter(|focus| *focus != 0),
-            caret: (valid && !info.hwndCaret.is_invalid())
+            focus: (!info.hwndFocus.is_invalid()).then_some(info.hwndFocus.0 as usize),
+            caret: (!info.hwndCaret.is_invalid())
                 .then(|| {
                     let mut top = POINT {
                         x: info.rcCaret.left,
@@ -78,11 +60,23 @@ impl Origin {
     }
 
     fn matches(self) -> bool {
-        let current = Self::capture();
-        self.window != 0
-            && self.window == current.window
-            && self.focus.is_some()
-            && self.focus == current.focus
+        let window = HWND(self.window as _);
+        self.focus.is_some_and(|focus| {
+            foreground_info(window).is_some_and(|info| info.hwndFocus.0 as usize == focus)
+        })
+    }
+}
+
+fn foreground_info(window: HWND) -> Option<GUITHREADINFO> {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        (window == GetForegroundWindow()
+            && GetGUIThreadInfo(0, &mut info).is_ok()
+            && window == info.hwndActive)
+            .then_some(info)
     }
 }
 
@@ -111,10 +105,8 @@ pub fn spawn(events: Sender<Event>) -> std::io::Result<(Sender<Command>, JoinHan
                         let element = focused_element(automation.as_ref(), origin);
                         let target = element
                             .as_ref()
-                            .filter(|_| valid(origin, &invalidated))
-                            .and_then(|element| {
-                                Target::capture_element(HWND(origin.window as _), element.clone())
-                            });
+                            .and_then(FocusedField::capture)
+                            .filter(|_| valid(origin, &invalidated));
                         let _ = events.send(Event::Located(id, geometry(element.as_ref(), origin)));
                         snapshot = target.map(|target| (id, origin, invalidated, target));
                     }
@@ -260,180 +252,147 @@ fn valid(origin: Origin, invalidated: &AtomicBool) -> bool {
             .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) >= 0 })
 }
 
+struct FocusedField {
+    element: IUIAutomationElement,
+    selection: Option<IUIAutomationTextRange>,
+}
+
+impl FocusedField {
+    fn capture(element: &IUIAutomationElement) -> Option<Self> {
+        unsafe {
+            if !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || !element.CurrentIsEnabled().ok()?.as_bool()
+                || element.CurrentIsPassword().ok()?.as_bool()
+            {
+                return None;
+            }
+            // Modern Notepad's RichEdit control can corrupt a Unicode input batch
+            // even when SendInput reports success. Leave the phrase in history.
+            if element
+                .CurrentClassName()
+                .is_ok_and(|class| class.to_string() == "RichEditD2DPT")
+            {
+                return None;
+            }
+
+            let selection = (|| {
+                let pattern: IUIAutomationTextPattern =
+                    element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+                let ranges = pattern.GetSelection().ok()?;
+                (ranges.Length().ok()? == 1).then(|| ranges.GetElement(0).ok())?
+            })();
+            let editable = element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|value| value.CurrentIsReadOnly())
+                .map(|read_only| !read_only.as_bool())
+                .unwrap_or_else(|_| {
+                    selection.as_ref().is_some_and(|range| {
+                        range
+                            .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                            .is_ok_and(|value| {
+                                let value = &*value.Anonymous.Anonymous;
+                                value.vt == VT_BOOL && value.Anonymous.boolVal.0 == 0
+                            })
+                    })
+                });
+            editable.then(|| Self {
+                element: element.clone(),
+                selection,
+            })
+        }
+    }
+
+    fn matches(&self, automation: &IUIAutomation, origin: Origin) -> Option<Self> {
+        let current = Self::capture(&focused_element(Some(automation), origin)?)?;
+        unsafe {
+            if !automation
+                .CompareElements(&self.element, &current.element)
+                .ok()?
+                .as_bool()
+            {
+                return None;
+            }
+            let same_selection = match (&self.selection, &current.selection) {
+                (Some(original), Some(current)) => {
+                    [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End]
+                        .into_iter()
+                        .all(|end| original.CompareEndpoints(end, current, end) == Ok(0))
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            same_selection.then_some(current)
+        }
+    }
+
+    fn is_multiline(&self) -> bool {
+        unsafe {
+            let aria = self.element.CurrentAriaProperties().ok();
+            if let Some(multiline) = aria.as_ref().and_then(|properties| {
+                properties
+                    .to_string()
+                    .split(';')
+                    .find_map(|property| match property {
+                        "multiline=true" => Some(true),
+                        "multiline=false" => Some(false),
+                        _ => None,
+                    })
+            }) {
+                return multiline;
+            }
+            self.selection.is_some()
+                && self.element.CurrentControlType() == Ok(UIA_DocumentControlTypeId)
+        }
+    }
+}
+
 fn deliver(
     automation: &IUIAutomation,
-    target: &Target,
+    target: &FocusedField,
     origin: Origin,
     invalidated: &AtomicBool,
     text: &str,
 ) -> bool {
-    if !valid(origin, invalidated) || !target.matches(automation) {
+    // Releasing the first Shift stops recording. Wait for the other Shift so
+    // Enter is never accidentally sent as Shift+Enter.
+    while valid(origin, invalidated) && shift_down() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !valid(origin, invalidated) {
         return false;
     }
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let rich_edit = target
-        .rich_edit_window()
-        .filter(|window| Some(window.0 as usize) == origin.focus);
-    // Enter can submit a single-line field. Only send it to a confirmed multiline editor.
-    if text.contains('\0') || (text.contains('\n') && rich_edit.is_none() && !target.is_multiline())
-    {
+    let Some(current) = target.matches(automation, origin) else {
         return false;
-    }
-    let can_send = || target.still_focused(automation) && valid(origin, invalidated);
-    if is_vscode(HWND(origin.window as _)) {
-        // Monaco can expose the initial selection through UIA without updating
-        // its document range after each Unicode packet.
-        return can_send() && send_text(&text);
-    }
-    // Notepad's RichEdit drops or duplicates Unicode packets in a batch.
-    // Keep the original per-character pacing for other unverified providers.
-    let chunk_chars = if rich_edit.is_some() || target.is_chromium() {
-        CHUNK_CHARS
-    } else {
-        1
     };
-    send_chunks(
-        &text,
-        chunk_chars,
-        |chunk| {
-            can_send()
-                && rich_edit.map_or_else(
-                    || send_text(chunk),
-                    |window| replace_rich_edit(window, chunk),
-                )
-        },
-        |prefix| {
-            let deadline = Instant::now() + Duration::from_millis(300);
-            loop {
-                if !can_send() {
-                    return false;
-                }
-                if target.received(prefix) {
-                    return true;
-                }
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        },
-    )
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let contains_line_break = text.contains('\n');
+    safe_to_type(&text, !contains_line_break || current.is_multiline())
+        && valid(origin, invalidated)
+        && !shift_down()
+        // A partial SendInput may already have reached the editor. Never replay it.
+        && send_text(&text)
 }
 
-fn send_chunks(
-    text: &str,
-    chunk_chars: usize,
-    mut send: impl FnMut(&str) -> bool,
-    mut confirm: impl FnMut(&[u16]) -> bool,
-) -> bool {
-    let mut prefix = Vec::with_capacity(text.len());
-    let mut remaining = text;
-    while !remaining.is_empty() {
-        let end = remaining
-            .char_indices()
-            .nth(chunk_chars)
-            .map_or(remaining.len(), |(index, _)| index);
-        let (chunk, rest) = remaining.split_at(end);
-        if !send(chunk) {
-            return false;
-        }
-        prefix.extend(chunk.encode_utf16());
-        // Confirm this chunk before sending the next one. A failed or partial
-        // SendInput must never replay events that may already be in the editor.
-        if !confirm(&prefix) {
-            return false;
-        }
-        remaining = rest;
-    }
-    true
+fn shift_down() -> bool {
+    unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 }
 }
 
-fn replace_rich_edit(window: HWND, text: &str) -> bool {
-    let text: Vec<_> = text
-        .encode_utf16()
-        .map(|unit| if unit == 10 { 13 } else { unit })
-        .chain([0])
-        .collect();
-    unsafe {
-        SendMessageTimeoutW(
-            window,
-            EM_REPLACESEL,
-            WPARAM(1), // Keep undo available in the editor.
-            LPARAM(text.as_ptr() as isize),
-            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-            300,
-            None,
-        )
-        .0 != 0
-    }
-}
-
-fn is_vscode(window: HWND) -> bool {
-    let mut id = 0;
-    let mut path = [0u16; 1024];
-    let mut length = path.len() as u32;
-    unsafe {
-        GetWindowThreadProcessId(window, Some(&mut id));
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else {
-            return false;
-        };
-        let result = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut length,
-        );
-        let _ = CloseHandle(process);
-        if result.is_err() {
-            return false;
-        }
-    }
-    let path = String::from_utf16_lossy(&path[..length as usize]);
-    path.rsplit('\\').next().is_some_and(|name| {
-        name.eq_ignore_ascii_case("Code.exe") || name.eq_ignore_ascii_case("Code - Insiders.exe")
-    })
+fn safe_to_type(text: &str, multiline: bool) -> bool {
+    // Enter can submit a form. Other control characters can move focus or edit text.
+    text.chars()
+        .all(|ch| !ch.is_control() || (ch == '\n' && multiline))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::send_chunks;
+    use super::safe_to_type;
 
     #[test]
-    fn stops_after_partially_sent_chunk_without_replaying_it() {
-        let mut output = String::new();
-        let mut confirmed = Vec::new();
-        assert!(!send_chunks(
-            "a🚀bcde",
-            2,
-            |chunk| {
-                if chunk == "bc" {
-                    output.push('b');
-                    return false;
-                }
-                output.push_str(chunk);
-                true
-            },
-            |prefix| {
-                confirmed = prefix.to_vec();
-                true
-            },
-        ));
-        assert_eq!(output, "a🚀b");
-        assert_eq!(String::from_utf16(&confirmed).unwrap(), "a🚀");
-    }
-
-    #[test]
-    fn stops_after_losing_the_target_before_confirmation() {
-        let mut sent = Vec::new();
-        assert!(!send_chunks(
-            "abcdef",
-            2,
-            |chunk| {
-                sent.push(chunk.to_owned());
-                true
-            },
-            |_| false,
-        ));
-        assert_eq!(sent, ["ab"]);
+    fn only_allows_line_breaks_in_multiline_fields() {
+        assert!(safe_to_type("Привет, GitHub 🚀", false));
+        assert!(safe_to_type("Первая строка\nВторая строка", true));
+        assert!(!safe_to_type("Первая строка\nВторая строка", false));
+        assert!(!safe_to_type("Смена\tполя", true));
+        assert!(!safe_to_type("NUL\0", true));
     }
 }
