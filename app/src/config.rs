@@ -7,10 +7,15 @@ use std::{
 };
 use windows_stand::keyboard::SHIFTS;
 
-const DEFAULT: &str = "hotkey = \"LeftShift+RightShift\"\r\nhistory_limit = 5\r\n";
+const DEFAULT: &str = "hotkey = \"Ctrl+Space\"\r\nhistory_limit = 5\r\n";
+
+pub enum Hotkey {
+    CtrlSpace,
+    Custom(Vec<u16>),
+}
 
 pub struct Config {
-    pub keys: Vec<u16>,
+    pub hotkey: Hotkey,
     pub history_limit: usize,
 }
 
@@ -62,9 +67,12 @@ impl Config {
                     if !tail.trim().is_empty() && !tail.trim_start().starts_with('#') {
                         return Err(error("после строки ожидается комментарий или конец строки"));
                     }
-                    hotkey = Some(parse_chord(keys).ok_or_else(|| {
-                        error("hotkey: укажи одну или две разные клавиши из LeftShift, RightShift, F1–F12")
-                    })?);
+                    hotkey = Some(match keys {
+                        "Ctrl+Space" => Hotkey::CtrlSpace,
+                        _ => Hotkey::Custom(parse_chord(keys).ok_or_else(|| {
+                            error("hotkey: укажи Ctrl+Space или одну или две разные клавиши из LeftShift, RightShift, F1–F12")
+                        })?),
+                    });
                 }
                 "history_limit" if limit.is_none() => {
                     let number = value.split('#').next().unwrap().trim();
@@ -90,7 +98,7 @@ impl Config {
             }
         }
         Ok(Self {
-            keys: hotkey.unwrap_or_else(|| SHIFTS.to_vec()),
+            hotkey: hotkey.unwrap_or(Hotkey::CtrlSpace),
             history_limit: limit.unwrap_or(5),
         })
     }
@@ -125,10 +133,15 @@ mod tests {
     #[test]
     fn defaults_and_custom_chord() {
         let defaults = Config::parse(DEFAULT).unwrap();
-        assert_eq!(defaults.keys, SHIFTS);
+        assert!(matches!(defaults.hotkey, Hotkey::CtrlSpace));
         assert_eq!(defaults.history_limit, 5);
+        let fallback = Config::parse("history_limit = 7").unwrap();
+        assert!(matches!(fallback.hotkey, Hotkey::CtrlSpace));
+        assert_eq!(fallback.history_limit, 7);
+        let legacy = Config::parse("hotkey = \"LeftShift+RightShift\"").unwrap();
+        assert!(matches!(legacy.hotkey, Hotkey::Custom(keys) if keys == SHIFTS));
         let custom = Config::parse("hotkey = 'LeftShift+F8' # test\nhistory_limit = 2").unwrap();
-        assert_eq!(custom.keys, [0x2a, 0x42]);
+        assert!(matches!(custom.hotkey, Hotkey::Custom(keys) if keys == [0x2a, 0x42]));
         assert_eq!(custom.history_limit, 2);
         assert!(Config::parse("hotkey = \"F8+F8\"").is_err());
         assert!(Config::parse("history_limit = 0").is_err());

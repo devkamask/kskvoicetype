@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod config;
 #[cfg(windows)]
+mod ctrl_space;
+#[cfg(windows)]
 mod editor;
 #[cfg(windows)]
 mod placement;

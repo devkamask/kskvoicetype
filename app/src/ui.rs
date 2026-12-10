@@ -1,5 +1,6 @@
 use crate::{
-    config::Config,
+    config::{Config, Hotkey},
+    ctrl_space,
     editor::{self, Geometry, Origin},
     placement,
     recognition::{self, Recording},
@@ -83,7 +84,7 @@ struct App {
     editor: Sender<editor::Command>,
     recorder: Sender<Recording>,
     events: Receiver<Event>,
-    chord: Chord,
+    chord: Option<Chord>,
     session: Option<Session>,
     history: VecDeque<String>,
     history_limit: usize,
@@ -109,26 +110,36 @@ impl App {
                 scan,
                 device,
                 pressed,
-            }) if self.chord.contains(scan) => {
-                let transition = self.chord.update(scan, device, pressed);
-                if let Some(session) = &self.session {
-                    session
-                        .chord_pressed
-                        .store(self.chord.any_pressed(), Ordering::Release);
-                }
-                match transition {
-                    Transition::Start => self.start(window),
-                    Transition::Stop => self.stop(window),
-                    Transition::None => {}
-                }
+            }) if self
+                .chord
+                .as_ref()
+                .is_some_and(|chord| chord.contains(scan)) =>
+            {
+                let chord = self.chord.as_mut().unwrap();
+                let transition = chord.update(scan, device, pressed);
+                let held = chord.any_pressed();
+                self.chord_changed(window, transition, held, unsafe { GetMessageTime() } as u32);
             }
+            Ok(Input::Key { scan, .. })
+                if self.chord.is_none() && ctrl_space::raw_chord_key(scan) => {}
             Ok(Input::Key { pressed: true, .. } | Input::MouseButtons) => self.invalidate(),
             Ok(_) => {}
             Err(_) => self.cancel(window),
         }
     }
 
-    fn start(&mut self, window: HWND) {
+    fn chord_changed(&mut self, window: HWND, transition: Transition, held: bool, time: u32) {
+        if let Some(session) = &self.session {
+            session.chord_pressed.store(held, Ordering::Release);
+        }
+        match transition {
+            Transition::Start => self.start(window, time),
+            Transition::Stop => self.stop(window),
+            Transition::None => {}
+        }
+    }
+
+    fn start(&mut self, window: HWND, input_time: u32) {
         if !self.ready || self.session.is_some() || self.menu_open {
             return;
         }
@@ -143,7 +154,6 @@ impl App {
         let id = self.sequence;
         let cancelled = Arc::new(AtomicBool::new(false));
         let invalidated = Arc::new(AtomicBool::new(false));
-        let input_time = unsafe { GetMessageTime() } as u32;
         if self
             .recorder
             .send(Recording {
@@ -218,7 +228,9 @@ impl App {
     }
 
     fn cancel(&mut self, window: HWND) {
-        self.chord.reset();
+        if let Some(chord) = &mut self.chord {
+            chord.reset();
+        }
         if let Some(session) = self.session.take() {
             session.invalidated.store(true, Ordering::Release);
             session.cancelled.store(true, Ordering::Release);
@@ -264,6 +276,7 @@ impl App {
             match event {
                 Event::Ready => {
                     self.ready = true;
+                    ctrl_space::enable(!self.locked && self.chord.is_none());
                     self.tray.status("Готово");
                 }
                 Event::Unavailable(error) => {
@@ -466,6 +479,16 @@ unsafe fn create_window(instance: HINSTANCE) -> windows::core::Result<HWND> {
 
 fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<dyn Error>> {
     keyboard::register(window).map_err(|error| format!("Raw Input: {error}"))?;
+    let (chord, keyboard_hook) = match config.hotkey {
+        Hotkey::CtrlSpace => (
+            None,
+            Some(
+                ctrl_space::Hook::install(window, instance)
+                    .map_err(|error| format!("Ctrl+Space: {error}"))?,
+            ),
+        ),
+        Hotkey::Custom(keys) => (Some(Chord::new(keys)), None),
+    };
     unsafe {
         WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)
             .map_err(|error| format!("Уведомления о блокировке Windows: {error}"))?;
@@ -486,7 +509,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
             editor,
             recorder,
             events,
-            chord: Chord::new(config.keys),
+            chord,
             session: None,
             history: VecDeque::new(),
             history_limit: config.history_limit,
@@ -508,7 +531,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
             app.cancel(window);
         }
     });
-    drop((foreground, focus));
+    drop((foreground, focus, keyboard_hook));
     let _ = recognition_worker.join();
     let _ = editor_worker.join();
     result
@@ -671,11 +694,32 @@ unsafe extern "system" fn window_proc(
             };
             match message {
                 WM_INPUT => app.input(window, lparam),
-                WM_INPUT_DEVICE_CHANGE if wparam.0 as u32 == GIDC_REMOVAL => app.cancel(window),
+                ctrl_space::MESSAGE if !app.locked && app.chord.is_none() => {
+                    use ctrl_space::Event::*;
+                    let (transition, held) = match wparam.0 {
+                        value if value == Start as usize => (Transition::Start, true),
+                        value if value == Stop as usize => (Transition::Stop, true),
+                        value if value == StopAndRelease as usize => (Transition::Stop, false),
+                        value if value == Release as usize => (Transition::None, false),
+                        value if value == OrdinarySpace as usize => {
+                            app.invalidate();
+                            return true;
+                        }
+                        _ => return false,
+                    };
+                    app.chord_changed(window, transition, held, lparam.0 as u32);
+                    return true;
+                }
+                WM_INPUT_DEVICE_CHANGE if wparam.0 as u32 == GIDC_REMOVAL => {
+                    ctrl_space::reset();
+                    app.cancel(window);
+                }
                 WM_WTSSESSION_CHANGE
                     if matches!(wparam.0 as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) =>
                 {
                     app.locked = wparam.0 as u32 == WTS_SESSION_LOCK;
+                    ctrl_space::enable(!app.locked && app.ready && app.chord.is_none());
+                    ctrl_space::reset();
                     app.cancel(window);
                 }
                 WM_TIMER if wparam.0 == TIMER => app.tick(window),
