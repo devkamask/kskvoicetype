@@ -261,16 +261,15 @@ impl App {
         self.hide(window);
     }
 
-    fn open(
-        &mut self,
-        window: HWND,
-        monitor: HMONITOR,
-        geometry: Option<&Geometry>,
-        initial_text: Option<&str>,
-    ) {
+    fn paint_draft(&mut self, window: HWND) -> windows::core::Result<()> {
+        let phase = self.session.as_ref().map(|session| session.phase);
+        self.draft
+            .paint_compact(window, self.title, draft_body(&self.text, phase))
+    }
+
+    fn open(&mut self, window: HWND, monitor: HMONITOR, geometry: Option<&Geometry>) {
         if !self.panel_open && placement::place(window, monitor, geometry).is_ok() {
-            let text = initial_text.unwrap_or(&self.text);
-            if let Err(error) = self.draft.paint_compact(window, self.title, text) {
+            if let Err(error) = self.paint_draft(window) {
                 self.tray.notify(&format!("Окно черновика: {error}"));
                 return;
             }
@@ -312,7 +311,7 @@ impl App {
                     // Keep the detailed reason available even when Windows hides notifications.
                     self.text = error;
                     self.title = "Ошибка загрузки модели";
-                    self.open(window, primary_monitor(), None, None);
+                    self.open(window, primary_monitor(), None);
                 }
                 Event::Located(id, geometry) => {
                     if let Some(session) = self.session.as_mut().filter(|session| session.id == id)
@@ -343,10 +342,7 @@ impl App {
             && let Some(session) = &self.session
             && let Some(geometry) = session.draft_geometry(Instant::now()).copied()
         {
-            self.open(window, session.monitor, Some(&geometry), Some(LISTENING));
-            if !self.text.is_empty() {
-                self.repaint(window);
-            }
+            self.open(window, session.monitor, Some(&geometry));
         }
         if self
             .hide_at
@@ -411,7 +407,7 @@ impl App {
             self.tray.status(self.title);
             self.tray.notify(self.title);
             if session.audio_ready {
-                self.open(window, session.monitor, None, None);
+                self.open(window, session.monitor, None);
             }
             self.hide_at = Some(Instant::now() + HISTORY_NOTICE_TIME);
             self.repaint(window);
@@ -434,6 +430,14 @@ impl App {
         } else {
             self.tray.notify(error);
         }
+    }
+}
+
+fn draft_body(text: &str, phase: Option<Phase>) -> &str {
+    match (text, phase) {
+        ("", Some(Phase::Recording)) => LISTENING,
+        ("", Some(Phase::Finishing)) => "Завершение…",
+        _ => text,
     }
 }
 
@@ -771,12 +775,7 @@ unsafe extern "system" fn window_proc(
                 REPAINT_DRAFT => {
                     app.repaint_pending = false;
                     if app.panel_open {
-                        let text = if app.title.is_empty() && app.text.is_empty() {
-                            LISTENING
-                        } else {
-                            &app.text
-                        };
-                        let _ = app.draft.paint_compact(window, app.title, text);
+                        let _ = app.paint_draft(window);
                     }
                     return true;
                 }
@@ -798,6 +797,16 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_shows_the_transcript_or_the_current_recording_status() {
+        assert_eq!(draft_body("", Some(Phase::Recording)), LISTENING);
+        assert_eq!(draft_body("", Some(Phase::Finishing)), "Завершение…");
+        for phase in [Phase::Recording, Phase::Finishing, Phase::Delivering] {
+            assert_eq!(draft_body("Привет", Some(phase)), "Привет");
+        }
+        assert_eq!(draft_body("", None), "");
+    }
 
     #[test]
     fn draft_waits_for_audio_from_the_current_held_session() {
