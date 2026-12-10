@@ -44,6 +44,7 @@ const REPAINT_DRAFT: u32 = WM_APP + 3;
 const POSITION_WAIT: Duration = Duration::from_millis(350);
 const NOTICE_TIME: Duration = Duration::from_secs(4);
 const HISTORY_NOTICE_TIME: Duration = Duration::from_secs(2);
+const LISTENING: &str = "Слушаю...";
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -53,6 +54,7 @@ pub enum Event {
     Ready,
     Unavailable(String),
     Located(u64, Geometry),
+    AudioReady(u64),
     Preview(u64, String),
     Finished(u64, Result<String, String>),
     Delivered(u64, bool),
@@ -73,9 +75,28 @@ struct Session {
     invalidated: Arc<AtomicBool>,
     chord_pressed: Arc<AtomicBool>,
     monitor: HMONITOR,
-    origin: Origin,
+    fallback: Geometry,
+    geometry: Option<Geometry>,
+    audio_ready: bool,
     started: Instant,
     input_time: u32,
+}
+
+impl Session {
+    fn mark_audio_ready(&mut self, id: u64) {
+        if self.id == id && self.phase == Phase::Recording {
+            self.audio_ready = true;
+        }
+    }
+
+    fn draft_geometry(&self, now: Instant) -> Option<&Geometry> {
+        if !self.audio_ready || self.phase != Phase::Recording {
+            return None;
+        }
+        self.geometry.as_ref().or_else(|| {
+            (now.duration_since(self.started) >= POSITION_WAIT).then_some(&self.fallback)
+        })
+    }
 }
 
 struct App {
@@ -170,7 +191,7 @@ impl App {
         self.title = "";
         self.text.clear();
         self.tray.status("Запись");
-        self.session = Some(Session {
+        let mut session = Session {
             id,
             phase: Phase::Recording,
             stop,
@@ -178,24 +199,23 @@ impl App {
             invalidated: invalidated.clone(),
             chord_pressed: Arc::new(AtomicBool::new(true)),
             monitor,
-            origin,
+            fallback: Geometry {
+                field: None,
+                caret: origin.caret,
+            },
+            geometry: None,
+            audio_ready: false,
             started: Instant::now(),
             input_time,
-        });
+        };
         if self
             .editor
             .send(editor::Command::Locate(id, origin, invalidated))
             .is_err()
         {
-            self.open(
-                window,
-                monitor,
-                Some(&Geometry {
-                    field: None,
-                    caret: origin.caret,
-                }),
-            );
+            session.geometry = Some(session.fallback);
         }
+        self.session = Some(session);
     }
 
     fn stop(&mut self, window: HWND) {
@@ -241,9 +261,16 @@ impl App {
         self.hide(window);
     }
 
-    fn open(&mut self, window: HWND, monitor: HMONITOR, geometry: Option<&Geometry>) {
+    fn open(
+        &mut self,
+        window: HWND,
+        monitor: HMONITOR,
+        geometry: Option<&Geometry>,
+        initial_text: Option<&str>,
+    ) {
         if !self.panel_open && placement::place(window, monitor, geometry).is_ok() {
-            if let Err(error) = self.draft.paint_compact(window, self.title, &self.text) {
+            let text = initial_text.unwrap_or(&self.text);
+            if let Err(error) = self.draft.paint_compact(window, self.title, text) {
                 self.tray.notify(&format!("Окно черновика: {error}"));
                 return;
             }
@@ -285,13 +312,20 @@ impl App {
                     // Keep the detailed reason available even when Windows hides notifications.
                     self.text = error;
                     self.title = "Ошибка загрузки модели";
-                    self.open(window, primary_monitor(), None);
+                    self.open(window, primary_monitor(), None, None);
                 }
-                Event::Located(id, geometry) if self.is_current(id) => {
-                    let monitor = self.session.as_ref().unwrap().monitor;
-                    self.open(window, monitor, Some(&geometry));
+                Event::Located(id, geometry) => {
+                    if let Some(session) = self.session.as_mut().filter(|session| session.id == id)
+                    {
+                        session.geometry = Some(geometry);
+                    }
                 }
-                Event::Preview(id, text) if self.is_recognizing(id) => {
+                Event::AudioReady(id) => {
+                    if let Some(session) = &mut self.session {
+                        session.mark_audio_ready(id);
+                    }
+                }
+                Event::Preview(id, text) if self.is_recognizing(id) && !text.trim().is_empty() => {
                     self.text = text;
                     self.repaint(window);
                 }
@@ -305,17 +339,14 @@ impl App {
             }
         }
 
-        if let Some(session) = &self.session
-            && session.started.elapsed() >= POSITION_WAIT
+        if !self.panel_open
+            && let Some(session) = &self.session
+            && let Some(geometry) = session.draft_geometry(Instant::now()).copied()
         {
-            self.open(
-                window,
-                session.monitor,
-                Some(&Geometry {
-                    field: None,
-                    caret: session.origin.caret,
-                }),
-            );
+            self.open(window, session.monitor, Some(&geometry), Some(LISTENING));
+            if !self.text.is_empty() {
+                self.repaint(window);
+            }
         }
         if self
             .hide_at
@@ -371,7 +402,7 @@ impl App {
     }
 
     fn delivery_done(&mut self, window: HWND, sent: bool) {
-        let monitor = self.session.take().unwrap().monitor;
+        let session = self.session.take().unwrap();
         if sent {
             self.tray.status("Готово");
             self.hide(window);
@@ -379,17 +410,15 @@ impl App {
             self.title = "Текст в истории";
             self.tray.status(self.title);
             self.tray.notify(self.title);
-            self.open(window, monitor, None);
+            if session.audio_ready {
+                self.open(window, session.monitor, None, None);
+            }
             self.hide_at = Some(Instant::now() + HISTORY_NOTICE_TIME);
             self.repaint(window);
         }
     }
 
     fn end_with_error(&mut self, window: HWND, error: &str) {
-        let monitor = self
-            .session
-            .as_ref()
-            .map_or_else(primary_monitor, |session| session.monitor);
         if let Some(session) = self.session.take() {
             session.cancelled.store(true, Ordering::Release);
             session.invalidated.store(true, Ordering::Release);
@@ -399,9 +428,12 @@ impl App {
         self.title = "Ошибка диктовки";
         self.text = error.to_owned();
         self.tray.status(self.title);
-        self.open(window, monitor, None);
-        self.hide_at = Some(Instant::now() + NOTICE_TIME);
-        self.repaint(window);
+        if self.panel_open {
+            self.hide_at = Some(Instant::now() + NOTICE_TIME);
+            self.repaint(window);
+        } else {
+            self.tray.notify(error);
+        }
     }
 }
 
@@ -739,7 +771,12 @@ unsafe extern "system" fn window_proc(
                 REPAINT_DRAFT => {
                     app.repaint_pending = false;
                     if app.panel_open {
-                        let _ = app.draft.paint_compact(window, app.title, &app.text);
+                        let text = if app.title.is_empty() && app.text.is_empty() {
+                            LISTENING
+                        } else {
+                            &app.text
+                        };
+                        let _ = app.draft.paint_compact(window, app.title, text);
                     }
                     return true;
                 }
@@ -761,6 +798,49 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_waits_for_audio_from_the_current_held_session() {
+        let started = Instant::now();
+        let mut session = Session {
+            id: 2,
+            phase: Phase::Recording,
+            stop: StopCapture::new().unwrap(),
+            cancelled: Arc::default(),
+            invalidated: Arc::default(),
+            chord_pressed: Arc::new(AtomicBool::new(true)),
+            monitor: HMONITOR::default(),
+            fallback: Geometry {
+                field: None,
+                caret: None,
+            },
+            geometry: None,
+            audio_ready: false,
+            started,
+            input_time: 0,
+        };
+        let deadline = started + POSITION_WAIT;
+        session.mark_audio_ready(1);
+        assert!(session.draft_geometry(deadline).is_none());
+
+        session.mark_audio_ready(2);
+        assert!(session.draft_geometry(started).is_none());
+        assert!(std::ptr::eq(
+            session.draft_geometry(deadline).unwrap(),
+            &session.fallback
+        ));
+        session.geometry = Some(session.fallback);
+        assert!(std::ptr::eq(
+            session.draft_geometry(started).unwrap(),
+            session.geometry.as_ref().unwrap()
+        ));
+
+        session.phase = Phase::Finishing;
+        assert!(session.draft_geometry(deadline).is_none());
+        session.audio_ready = false;
+        session.mark_audio_ready(2);
+        assert!(!session.audio_ready);
+    }
 
     #[test]
     fn history_keeps_the_latest_full_entries_in_order() {

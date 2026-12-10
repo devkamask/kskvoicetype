@@ -1,7 +1,7 @@
 use crate::ui::Event;
 use asr_wav::{
     RecognitionModels, load_models_from,
-    mic::{Capture, StopCapture, enqueue, recognize},
+    mic::{AudioBlock, Capture, StopCapture, enqueue, recognize},
 };
 use std::{
     env,
@@ -9,7 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
 };
@@ -84,9 +84,10 @@ fn record(
     }
     let failed = Arc::new(AtomicBool::new(false));
     let (audio, blocks) = mpsc::sync_channel(AUDIO_QUEUE_BLOCKS);
+    let mut ready = Some((events.clone(), recording.id));
     let (mut capture, format) = Capture::start_with_stop(
         recording.stop,
-        move |block| enqueue(&audio, block, AUDIO_QUEUE_BLOCKS),
+        move |block| enqueue_recording_audio(&audio, block, &mut ready),
         || {},
         failed.clone(),
     )?;
@@ -115,4 +116,47 @@ fn record(
         }
     })?;
     Ok(result.text)
+}
+
+fn enqueue_recording_audio(
+    audio: &SyncSender<AudioBlock>,
+    block: AudioBlock,
+    ready: &mut Option<(Sender<Event>, u64)>,
+) -> Result<(), String> {
+    enqueue(audio, block, AUDIO_QUEUE_BLOCKS)?;
+    if let Some((events, id)) = ready.take() {
+        let _ = events.send(Event::AudioReady(id));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_queued_block_announces_readiness_including_silence() {
+        let (events, received) = mpsc::channel();
+        let (audio, blocks) = mpsc::sync_channel(1);
+        let mut ready = Some((events, 42));
+        let block = |frames| AudioBlock {
+            frames,
+            data: None,
+            discontinuity: false,
+        };
+
+        audio.try_send(block(1)).unwrap();
+        assert!(enqueue_recording_audio(&audio, block(2), &mut ready).is_err());
+        assert!(received.try_recv().is_err());
+        assert_eq!(blocks.try_recv().unwrap().frames, 1);
+
+        enqueue_recording_audio(&audio, block(3), &mut ready).unwrap();
+        assert!(matches!(received.try_recv(), Ok(Event::AudioReady(42))));
+        let first = blocks.try_recv().unwrap();
+        assert_eq!(first.frames, 3);
+        assert!(first.data.is_none());
+
+        enqueue_recording_audio(&audio, block(4), &mut ready).unwrap();
+        assert!(received.try_recv().is_err());
+    }
 }

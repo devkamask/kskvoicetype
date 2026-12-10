@@ -80,6 +80,7 @@ fn foreground_info(window: HWND) -> Option<GUITHREADINFO> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Geometry {
     pub field: Option<RECT>,
     pub caret: Option<RECT>,

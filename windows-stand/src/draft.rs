@@ -31,6 +31,7 @@ pub const COMPACT_HEIGHT: i32 = 82;
 const COMPACT_PADDING_X: f32 = 10.0;
 const COMPACT_PADDING_Y: f32 = 6.0;
 const COMPACT_BODY_TOP: f32 = 24.0;
+const COMPACT_BORDER: f32 = 2.0;
 pub const THEME_CHANGED: u32 = WM_APP + 1;
 pub const COPY: (f32, f32) = (14.0, 150.0);
 pub const CLOSE: (f32, f32) = (310.0, 396.0);
@@ -191,6 +192,17 @@ impl Draft {
             };
             let target = &surface.target;
             let mut background = color(&self.settings, UIColorType::Background)?;
+            let luminance = 0.2126 * background.r + 0.7152 * background.g + 0.0722 * background.b;
+            let edge = if luminance >= 0.5 { 0.0 } else { 1.0 };
+            let outline = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: edge,
+                    g: edge,
+                    b: edge,
+                    a: 1.0,
+                },
+                None,
+            )?;
             background.a = 0.85;
             let background = target.CreateSolidColorBrush(&background, None)?;
             let foreground = color(&self.settings, UIColorType::Foreground)?;
@@ -220,15 +232,16 @@ impl Draft {
 
             target.BeginDraw();
             target.Clear(None);
-            let radius = 8.0_f32.min(size.width / 2.0).min(size.height / 2.0);
-            target.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: rect(0.0, 0.0, size.width, size.height),
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                &background,
+            target.FillRectangle(&rect(0.0, 0.0, size.width, size.height), &background);
+            let inset = COMPACT_BORDER / 2.0;
+            target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            target.DrawRectangle(
+                &rect(inset, inset, size.width - inset, size.height - inset),
+                &outline,
+                COMPACT_BORDER,
+                None,
             );
+            target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             if !title.is_empty() && area.right > area.left && area.bottom > COMPACT_PADDING_Y {
                 target.DrawText(
                     &title,
