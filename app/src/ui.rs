@@ -70,6 +70,7 @@ struct Session {
     stop: StopCapture,
     cancelled: Arc<AtomicBool>,
     invalidated: Arc<AtomicBool>,
+    chord_pressed: Arc<AtomicBool>,
     monitor: HMONITOR,
     origin: Origin,
     started: Instant,
@@ -108,11 +109,19 @@ impl App {
                 scan,
                 device,
                 pressed,
-            }) if self.chord.contains(scan) => match self.chord.update(scan, device, pressed) {
-                Transition::Start => self.start(window),
-                Transition::Stop => self.stop(window),
-                Transition::None => {}
-            },
+            }) if self.chord.contains(scan) => {
+                let transition = self.chord.update(scan, device, pressed);
+                if let Some(session) = &self.session {
+                    session
+                        .chord_pressed
+                        .store(self.chord.any_pressed(), Ordering::Release);
+                }
+                match transition {
+                    Transition::Start => self.start(window),
+                    Transition::Stop => self.stop(window),
+                    Transition::None => {}
+                }
+            }
             Ok(Input::Key { pressed: true, .. } | Input::MouseButtons) => self.invalidate(),
             Ok(_) => {}
             Err(_) => self.cancel(window),
@@ -157,6 +166,7 @@ impl App {
             stop,
             cancelled,
             invalidated: invalidated.clone(),
+            chord_pressed: Arc::new(AtomicBool::new(true)),
             monitor,
             origin,
             started: Instant::now(),
@@ -335,7 +345,11 @@ impl App {
             self.delivery_done(window, false);
         } else if self
             .editor
-            .send(editor::Command::Deliver(id, text))
+            .send(editor::Command::Deliver(
+                id,
+                text,
+                session.chord_pressed.clone(),
+            ))
             .is_err()
         {
             self.delivery_done(window, false);
@@ -537,7 +551,7 @@ fn event_hook(event: u32) -> windows::core::Result<Hook> {
             Some(focus_changed),
             0,
             0,
-            WINEVENT_OUTOFCONTEXT,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
     if hook.is_invalid() {

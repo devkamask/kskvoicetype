@@ -2,7 +2,10 @@ use std::{collections::HashSet, mem::size_of};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM},
-        UI::{Input::*, WindowsAndMessaging::*},
+        UI::{
+            Input::{KeyboardAndMouse::VK_MENU, *},
+            WindowsAndMessaging::*,
+        },
     },
     core::Result,
 };
@@ -35,6 +38,10 @@ impl Chord {
 
     pub fn reset(&mut self) {
         self.down.clear();
+    }
+
+    pub fn any_pressed(&self) -> bool {
+        !self.down.is_empty()
     }
 
     fn held(&self) -> bool {
@@ -114,14 +121,7 @@ pub fn read(data: LPARAM) -> Result<Input> {
             return Err(windows::core::Error::from_thread());
         }
         Ok(match RID_DEVICE_INFO_TYPE(input.header.dwType) {
-            RIM_TYPEKEYBOARD => {
-                let key = input.data.keyboard;
-                Input::Key {
-                    scan: key.MakeCode | ((key.Flags & (RI_KEY_E0 | RI_KEY_E1) as u16) << 8),
-                    device: input.header.hDevice.0 as usize,
-                    pressed: key.Flags & RI_KEY_BREAK as u16 == 0,
-                }
-            }
+            RIM_TYPEKEYBOARD => decode_key(input.data.keyboard, input.header.hDevice.0 as usize),
             RIM_TYPEMOUSE if input.data.mouse.Anonymous.Anonymous.usButtonFlags != 0 => {
                 Input::MouseButtons
             }
@@ -130,20 +130,75 @@ pub fn read(data: LPARAM) -> Result<Input> {
     }
 }
 
+fn decode_key(key: RAWKEYBOARD, device: usize) -> Input {
+    let scan = key.MakeCode | ((key.Flags & (RI_KEY_E0 | RI_KEY_E1) as u16) << 8);
+    // Device-less Shift and Left Alt packets were observed alongside the hardware
+    // chord. They must neither start a recording nor invalidate its target.
+    if device == 0 && (SHIFTS.contains(&scan) || (key.VKey == VK_MENU.0 && scan == 0x38)) {
+        return Input::Other;
+    }
+    Input::Key {
+        scan,
+        device,
+        pressed: key.Flags & RI_KEY_BREAK as u16 == 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT;
+
+    #[test]
+    fn ignores_device_less_chord_modifiers_but_keeps_hardware_input_and_other_keys() {
+        let alt = RAWKEYBOARD {
+            MakeCode: 0x38,
+            VKey: VK_MENU.0,
+            ..Default::default()
+        };
+        assert!(matches!(decode_key(alt, 0), Input::Other));
+        assert!(matches!(
+            decode_key(alt, 1),
+            Input::Key { pressed: true, .. }
+        ));
+
+        for scan in SHIFTS {
+            let shift = RAWKEYBOARD {
+                MakeCode: scan,
+                ..Default::default()
+            };
+            assert!(matches!(decode_key(shift, 0), Input::Other));
+            assert!(matches!(
+                decode_key(shift, 1),
+                Input::Key { pressed: true, .. }
+            ));
+        }
+
+        let left = RAWKEYBOARD {
+            MakeCode: 0x4b,
+            Flags: RI_KEY_E0 as u16,
+            VKey: VK_LEFT.0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_key(left, 0),
+            Input::Key { pressed: true, .. }
+        ));
+    }
 
     #[test]
     fn can_start_again_with_the_other_shift_still_down() {
         let [left, right] = SHIFTS;
         let mut chord = Chord::default();
         assert_eq!(chord.update(right, 1, true), Transition::None);
+        assert!(chord.any_pressed());
         for _ in 0..2 {
             assert_eq!(chord.update(left, 1, true), Transition::Start);
             assert_eq!(chord.update(left, 1, true), Transition::None);
             assert_eq!(chord.update(left, 1, false), Transition::Stop);
+            assert!(chord.any_pressed());
         }
         assert_eq!(chord.update(right, 1, false), Transition::None);
+        assert!(!chord.any_pressed());
     }
 }

@@ -108,37 +108,6 @@ impl Target {
         }
     }
 
-    pub fn rich_edit_window(&self) -> Option<HWND> {
-        unsafe {
-            if self.element.CurrentClassName().ok()?.to_string() != "RichEditD2DPT" {
-                return None;
-            }
-            let window = self.element.CurrentNativeWindowHandle().ok()?;
-            (!window.is_invalid()).then_some(window)
-        }
-    }
-
-    pub fn is_chromium(&self) -> bool {
-        unsafe {
-            self.element
-                .CurrentFrameworkId()
-                .is_ok_and(|id| id.to_string() == "Chrome")
-        }
-    }
-
-    pub fn is_multiline(&self) -> bool {
-        unsafe {
-            self.element
-                .CurrentAriaProperties()
-                .is_ok_and(|properties| {
-                    properties
-                        .to_string()
-                        .split(';')
-                        .any(|property| property == "multiline=true")
-                })
-        }
-    }
-
     pub fn received(&self, units: &[u16]) -> bool {
         unsafe {
             let check = || -> Option<bool> {
