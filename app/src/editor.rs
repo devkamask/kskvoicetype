@@ -7,7 +7,7 @@ use std::{
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -87,7 +87,7 @@ pub struct Geometry {
 
 pub enum Command {
     Locate(u64, Origin, Arc<AtomicBool>),
-    Deliver(u64, String),
+    Deliver(u64, String, Arc<AtomicBool>),
     Forget(u64),
 }
 
@@ -110,12 +110,19 @@ pub fn spawn(events: Sender<Event>) -> std::io::Result<(Sender<Command>, JoinHan
                         let _ = events.send(Event::Located(id, geometry(element.as_ref(), origin)));
                         snapshot = target.map(|target| (id, origin, invalidated, target));
                     }
-                    Command::Deliver(id, text) => {
+                    Command::Deliver(id, text, chord_pressed) => {
                         let sent = snapshot.take().is_some_and(
                             |(stored_id, origin, invalidated, target)| {
                                 stored_id == id
                                     && automation.as_ref().is_some_and(|automation| {
-                                        deliver(automation, &target, origin, &invalidated, &text)
+                                        deliver(
+                                            automation,
+                                            &target,
+                                            origin,
+                                            &invalidated,
+                                            &chord_pressed,
+                                            &text,
+                                        )
                                     })
                             },
                         );
@@ -245,11 +252,7 @@ fn range_rectangle(range: &IUIAutomationTextRange) -> Option<RECT> {
 }
 
 fn valid(origin: Origin, invalidated: &AtomicBool) -> bool {
-    !invalidated.load(Ordering::Acquire)
-        && origin.matches()
-        && [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-            .into_iter()
-            .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) >= 0 })
+    !invalidated.load(Ordering::Acquire) && origin.matches()
 }
 
 struct FocusedField {
@@ -351,30 +354,51 @@ fn deliver(
     target: &FocusedField,
     origin: Origin,
     invalidated: &AtomicBool,
+    chord_pressed: &AtomicBool,
     text: &str,
 ) -> bool {
-    // Releasing the first Shift stops recording. Wait for the other Shift so
-    // Enter is never accidentally sent as Shift+Enter.
-    while valid(origin, invalidated) && shift_down() {
-        thread::sleep(Duration::from_millis(10));
-    }
-    if !valid(origin, invalidated) {
-        return false;
-    }
-    let Some(current) = target.matches(automation, origin) else {
-        return false;
-    };
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let contains_line_break = text.contains('\n');
-    safe_to_type(&text, !contains_line_break || current.is_multiline())
-        && valid(origin, invalidated)
-        && !shift_down()
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let input_blocked =
+        || chord_pressed.load(Ordering::Acquire) || modifiers_down(contains_line_break);
+    loop {
+        if !valid(origin, invalidated) {
+            return false;
+        }
+        if input_blocked() {
+            // A modifier may briefly remain active after the recording ends.
+            // Keep the completed phrase in history if it stays down.
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+
+        let Some(current) = target.matches(automation, origin) else {
+            return false;
+        };
+        if !safe_to_type(&text, !contains_line_break || current.is_multiline())
+            || !valid(origin, invalidated)
+        {
+            return false;
+        }
+        if input_blocked() {
+            continue;
+        }
         // A partial SendInput may already have reached the editor. Never replay it.
-        && send_text(&text)
+        return send_text(&text);
+    }
 }
 
-fn shift_down() -> bool {
-    unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 }
+fn modifiers_down(contains_line_break: bool) -> bool {
+    // Unicode packets carry the character itself. Only the Enter key used for
+    // line breaks can be reinterpreted by the target while Shift is active.
+    [VK_MENU, VK_CONTROL, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .chain(contains_line_break.then_some(VK_SHIFT))
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
 }
 
 fn safe_to_type(text: &str, multiline: bool) -> bool {
