@@ -41,3 +41,4 @@ Source: "{#PayloadDir}\KskVoiceType-sources.tar.gz"; DestDir: "{app}"; Flags: ig
 
 [Icons]
 Name: "{userprograms}\KskVoiceType"; Filename: "{app}\kskvoicetype.exe"; WorkingDir: "{app}"
+Name: "{userstartup}\KskVoiceType"; Filename: "{app}\kskvoicetype.exe"; WorkingDir: "{app}"

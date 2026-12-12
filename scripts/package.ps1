@@ -48,13 +48,8 @@ New-Item -ItemType Directory -Force $sourceTinyasr, "$payload/models", $licenses
 # Export from Git and compile this same tree, so local files cannot enter the source archive.
 Invoke-Checked git -C $root archive --format=tar "--output=$stage/project.tar" $commit
 Invoke-Checked tar.exe -xf "$stage/project.tar" -C $source
-$tinyasrPaths = @('Cargo.toml', 'LICENSE', 'src')
-Invoke-Checked git -C $tinyasr diff --quiet $expectedTinyasr -- @tinyasrPaths
-foreach ($relative in (Invoke-Checked git -C $tinyasr ls-tree -r --name-only $expectedTinyasr -- @tinyasrPaths)) {
-    $destination = Join-Path $sourceTinyasr $relative
-    New-Item -ItemType Directory -Force (Split-Path $destination) | Out-Null
-    Copy-Item -LiteralPath (Join-Path $tinyasr $relative) -Destination $destination
-}
+Invoke-Checked git -C $tinyasr archive --format=tar "--output=$stage/tinyasr.tar" $expectedTinyasr -- Cargo.toml LICENSE src
+Invoke-Checked tar.exe -xf "$stage/tinyasr.tar" -C $sourceTinyasr
 
 Push-Location $source
 try {
