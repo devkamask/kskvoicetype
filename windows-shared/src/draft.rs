@@ -31,7 +31,8 @@ pub const COMPACT_HEIGHT: i32 = 82;
 const COMPACT_PADDING_X: f32 = 10.0;
 const COMPACT_PADDING_Y: f32 = 6.0;
 const COMPACT_BODY_TOP: f32 = 24.0;
-const COMPACT_BORDER: f32 = 2.0;
+const COMPACT_BORDER: f32 = 1.0;
+const COMPACT_RADIUS: f32 = 6.0;
 pub const THEME_CHANGED: u32 = WM_APP + 1;
 pub const COPY: (f32, f32) = (14.0, 150.0);
 pub const CLOSE: (f32, f32) = (310.0, 396.0);
@@ -232,16 +233,15 @@ impl Draft {
 
             target.BeginDraw();
             target.Clear(None);
-            target.FillRectangle(&rect(0.0, 0.0, size.width, size.height), &background);
             let inset = COMPACT_BORDER / 2.0;
-            target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            target.DrawRectangle(
-                &rect(inset, inset, size.width - inset, size.height - inset),
-                &outline,
-                COMPACT_BORDER,
-                None,
-            );
-            target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            // Подложка заканчивается на середине линии рамки, чтобы не давать каймы на углах.
+            let shape = D2D1_ROUNDED_RECT {
+                rect: rect(inset, inset, size.width - inset, size.height - inset),
+                radiusX: COMPACT_RADIUS - inset,
+                radiusY: COMPACT_RADIUS - inset,
+            };
+            target.FillRoundedRectangle(&shape, &background);
+            target.DrawRoundedRectangle(&shape, &outline, COMPACT_BORDER, None);
             if !title.is_empty() && area.right > area.left && area.bottom > COMPACT_PADDING_Y {
                 target.DrawText(
                     &title,

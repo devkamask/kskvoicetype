@@ -29,7 +29,10 @@ use windows::{
         System::{
             Com::*, LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Threading::CreateMutexW,
         },
-        UI::{Accessibility::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::*, Input::KeyboardAndMouse::GetDoubleClickTime, Shell::NIN_SELECT,
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
@@ -112,6 +115,7 @@ struct App {
     panel_open: bool,
     repaint_pending: bool,
     menu_open: bool,
+    menu_closed: Option<Instant>,
     hide_at: Option<Instant>,
     sequence: u64,
     title: &'static str,
@@ -603,6 +607,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
             panel_open: false,
             repaint_pending: false,
             menu_open: false,
+            menu_closed: None,
             hide_at: None,
             sequence: 0,
             title: "",
@@ -691,11 +696,16 @@ fn primary_monitor() -> HMONITOR {
     unsafe { MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY) }
 }
 
-fn open_menu(window: HWND, point: POINT) {
+fn open_menu(window: HWND, point: POINT, history_only: bool) {
     let entries = APP.with(|cell| {
         let mut app = cell.try_borrow_mut().ok()?;
         let app = app.as_mut()?;
-        if app.menu_open {
+        // Второй клик двойного щелчка сначала закрывает меню, а потом присылает NIN_SELECT.
+        let double_click = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+        let just_closed = app
+            .menu_closed
+            .is_some_and(|closed| closed.elapsed() < double_click);
+        if app.menu_open || (history_only && just_closed) {
             return None;
         }
         app.invalidate(format_args!("меню трея"));
@@ -705,10 +715,11 @@ fn open_menu(window: HWND, point: POINT) {
     let Some(entries) = entries else {
         return;
     };
-    let selection = tray::show_menu(window, &entries, point);
+    let selection = tray::show_menu(window, &entries, point, history_only);
     APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             app.menu_open = false;
+            app.menu_closed = Some(Instant::now());
             match selection {
                 Ok(tray::Selection::Copy(index)) => {
                     let message = if target::copy(window, &entries[index]).is_ok() {
@@ -754,7 +765,8 @@ unsafe extern "system" fn window_proc(
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
-            tray::CALLBACK if lparam.0 as u16 as u32 == WM_CONTEXTMENU => {
+            tray::CALLBACK if matches!(lparam.0 as u16 as u32, WM_CONTEXTMENU | NIN_SELECT) => {
+                let history_only = lparam.0 as u16 as u32 == NIN_SELECT;
                 let mut point = POINT {
                     x: wparam.0 as i16 as i32,
                     y: (wparam.0 >> 16) as i16 as i32,
@@ -762,7 +774,7 @@ unsafe extern "system" fn window_proc(
                 if point.x == -1 && point.y == -1 {
                     let _ = GetCursorPos(&mut point);
                 }
-                open_menu(window, point);
+                open_menu(window, point, history_only);
                 return LRESULT(0);
             }
             _ => {}
