@@ -1,6 +1,6 @@
 use crate::{
     config::{Config, Hotkey},
-    ctrl_space,
+    ctrl_space, debug_log,
     editor::{self, Geometry, Origin},
     placement,
     recognition::{self, Recording},
@@ -11,6 +11,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     error::Error,
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -60,7 +61,7 @@ pub enum Event {
     Delivered(u64, bool),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Recording,
     Finishing,
@@ -143,7 +144,19 @@ impl App {
             }
             Ok(Input::Key { scan, .. })
                 if self.chord.is_none() && ctrl_space::raw_chord_key(scan) => {}
-            Ok(Input::Key { pressed: true, .. } | Input::MouseButtons) => self.invalidate(),
+            Ok(Input::Key {
+                scan,
+                device,
+                pressed: true,
+            }) => {
+                // У впрыснутых Unicode-пакетов scan равен самому символу: его не пишем.
+                if device == 0 {
+                    self.invalidate(format_args!("raw key injected"));
+                } else {
+                    self.invalidate(format_args!("raw key scan={scan:#x}"));
+                }
+            }
+            Ok(Input::MouseButtons) => self.invalidate(format_args!("mouse button")),
             Ok(_) => {}
             Err(_) => self.cancel(window),
         }
@@ -173,6 +186,15 @@ impl App {
         };
         self.sequence += 1;
         let id = self.sequence;
+        debug_log::write(
+            id,
+            format_args!(
+                "старт: window={:#x} focus={:#x} caret={}",
+                origin.window,
+                origin.focus.unwrap_or(0),
+                origin.caret.is_some()
+            ),
+        );
         let cancelled = Arc::new(AtomicBool::new(false));
         let invalidated = Arc::new(AtomicBool::new(false));
         if self
@@ -185,6 +207,7 @@ impl App {
             .is_err()
         {
             self.tray.status("Распознавание недоступно");
+            debug_log::write(id, format_args!("итог: распознавание недоступно"));
             return;
         }
         self.hide(window);
@@ -241,9 +264,18 @@ impl App {
         self.repaint(window);
     }
 
-    fn invalidate(&self) {
-        if let Some(session) = &self.session {
-            session.invalidated.store(true, Ordering::Release);
+    fn invalidate(&self, source: fmt::Arguments<'_>) {
+        if let Some(session) = &self.session
+            && !session.invalidated.swap(true, Ordering::AcqRel)
+        {
+            debug_log::write(
+                session.id,
+                format_args!(
+                    "инвалидация: {source}, +{} мс от старта, фаза {:?}",
+                    session.started.elapsed().as_millis(),
+                    session.phase
+                ),
+            );
         }
     }
 
@@ -257,6 +289,7 @@ impl App {
             let _ = session.stop.signal();
             let _ = self.editor.send(editor::Command::Forget(session.id));
             self.tray.status("Готово");
+            debug_log::write(session.id, format_args!("итог: сессия отменена"));
         }
         self.hide(window);
     }
@@ -372,15 +405,21 @@ impl App {
                 self.session = None;
                 self.tray.status("Готово");
                 self.hide(window);
+                debug_log::write(id, format_args!("итог: пусто"));
                 return;
             }
             Ok(text) => text,
         };
         save_history(&mut self.history, self.history_limit, text.clone());
+        debug_log::write(
+            id,
+            format_args!("распознано символов: {}", text.chars().count()),
+        );
         self.text.clone_from(&text);
         let session = self.session.as_mut().unwrap();
         session.phase = Phase::Delivering;
         if session.invalidated.load(Ordering::Acquire) {
+            debug_log::write(id, format_args!("Deliver не запрошен: invalidated"));
             let _ = self.editor.send(editor::Command::Forget(id));
             self.delivery_done(window, false);
         } else if self
@@ -392,6 +431,10 @@ impl App {
             ))
             .is_err()
         {
+            debug_log::write(
+                id,
+                format_args!("Deliver не запрошен: поток редактора закрыт"),
+            );
             self.delivery_done(window, false);
         }
         self.repaint(window);
@@ -399,6 +442,17 @@ impl App {
 
     fn delivery_done(&mut self, window: HWND, sent: bool) {
         let session = self.session.take().unwrap();
+        debug_log::write(
+            session.id,
+            format_args!(
+                "итог: {}",
+                if sent {
+                    "вставлено"
+                } else {
+                    "в историю"
+                }
+            ),
+        );
         if sent {
             self.tray.status("Готово");
             self.hide(window);
@@ -420,6 +474,7 @@ impl App {
             session.invalidated.store(true, Ordering::Release);
             let _ = session.stop.signal();
             let _ = self.editor.send(editor::Command::Forget(session.id));
+            debug_log::write(session.id, format_args!("итог: ошибка диктовки"));
         }
         self.title = "Ошибка диктовки";
         self.text = error.to_owned();
@@ -455,6 +510,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             return Err("KskVoiceType уже запущен".into());
         }
         let config = Config::load()?;
+        debug_log::init(config.debug_log);
+        debug_log::write(
+            0,
+            format_args!("запуск версии {}", env!("CARGO_PKG_VERSION")),
+        );
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let result = run_window(config);
         CoUninitialize();
@@ -640,7 +700,15 @@ unsafe extern "system" fn focus_changed(
             if let Some(session) = app.session.as_ref()
                 && now.wrapping_sub(time) <= now.wrapping_sub(session.input_time)
             {
-                app.invalidate();
+                let kind = if event == EVENT_SYSTEM_FOREGROUND {
+                    "foreground"
+                } else {
+                    "focus event"
+                };
+                app.invalidate(format_args!(
+                    "{kind} event={event:#x} hwnd={:#x}",
+                    hwnd.0 as usize
+                ));
             }
             if event == EVENT_SYSTEM_FOREGROUND {
                 let _ = app.editor.send(editor::Command::WarmFocus(hwnd.0 as usize));
@@ -660,7 +728,7 @@ fn open_menu(window: HWND, point: POINT) {
         if app.menu_open {
             return None;
         }
-        app.invalidate();
+        app.invalidate(format_args!("меню трея"));
         app.menu_open = true;
         Some(app.history.iter().cloned().collect::<Vec<_>>())
     });
@@ -746,7 +814,7 @@ unsafe extern "system" fn window_proc(
                         value if value == StopAndRelease as usize => (Transition::Stop, false),
                         value if value == Release as usize => (Transition::None, false),
                         value if value == OrdinarySpace as usize => {
-                            app.invalidate();
+                            app.invalidate(format_args!("обычный пробел"));
                             return true;
                         }
                         _ => return false,
