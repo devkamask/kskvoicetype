@@ -20,6 +20,26 @@
 | Иконка и ресурсы EXE | [исходный SVG](../app/assets/microphone.svg), [экспорт ICO](../scripts/make-icon.ps1), [build.rs](../app/build.rs) |
 | Установка, обновление, состав пакета | [package.ps1](../scripts/package.ps1), [сценарий Inno Setup](../packaging/KskVoiceType.iss), [инструкция по упаковке](packaging.md) |
 
+## Короткие команды cargo
+
+Псевдонимы заданы в [.cargo/config.toml](../.cargo/config.toml), в разделе `[alias]`. Они действуют, когда команда запущена из папки проекта.
+
+| Команда | Полная команда | Что делает |
+|---|---|---|
+| `cargo t` | `cargo test --workspace --locked --offline --target x86_64-pc-windows-msvc` | Запускает тесты всех пакетов проекта |
+| `cargo app` | `cargo run --release --locked --offline --target x86_64-pc-windows-msvc -p kskvoicetype` | Собирает релизную версию и запускает приложение в трее |
+| `cargo rel` | `cargo build --release --locked --offline --target x86_64-pc-windows-msvc -p kskvoicetype` | Только собирает релизную версию |
+
+Что значат флаги:
+
+- `--locked` — не менять `Cargo.lock`, то есть собирать ровно с теми версиями библиотек, что в нём записаны. Если файл пришлось бы изменить, команда остановится с ошибкой.
+- `--offline` — не обращаться в интернет. Библиотеки должны быть скачаны заранее командой `cargo fetch`.
+- `--target x86_64-pc-windows-msvc` — собирать под 64-разрядную Windows с инструментами Microsoft. Результат попадает в `target\x86_64-pc-windows-msvc\`.
+
+Чтобы добавить свой псевдоним, допиши в раздел `[alias]` строку `имя = "команда с флагами"`, без слова `cargo` в начале. Например, `lint = "clippy --workspace"` даст команду `cargo lint`. Не называй псевдоним именем встроенной команды вроде `build` или `test`.
+
+`scripts/package.ps1` в своей временной копии исходников заменяет `.cargo/config.toml` на настройки для `vendor/`, поэтому в архиве исходников из установщика псевдонимов нет. Сам скрипт вызывает полные команды, так что это нормально.
+
 ## Тесты
 
 После подготовки зависимостей запусти из корня проекта:
@@ -27,6 +47,8 @@
 ```powershell
 cargo test --workspace --locked --offline --target x86_64-pc-windows-msvc
 ```
+
+`cargo t` — то же самое, см. [короткие команды](#короткие-команды-cargo).
 
 | Что проверяется | Где находится тест |
 |---|---|
