@@ -44,6 +44,8 @@ cargo build --release --locked --offline --target x86_64-pc-windows-msvc -p kskv
 .\target\x86_64-pc-windows-msvc\release\kskvoicetype.exe
 ```
 
+Для повседневной работы есть [короткие команды cargo](docs/development.md#короткие-команды-cargo).
+
 Подготовка зависимостей и весов требует интернета. Собранному приложению нужны `en-ru-uk.tzf` и `silero_vad.onnx`. При запуске из репозитория они находятся в `.local/models`, при установке — в каталоге `models` рядом с EXE. [Подготовка моделей и контрольные суммы](docs/asr-wav.md) · [Упаковка, обновление и удаление](docs/packaging.md)
 
 ## Для разработчиков
