@@ -102,9 +102,13 @@ pub enum Selection {
     Dismissed,
 }
 
-pub fn show_menu(window: HWND, entries: &[String], point: POINT) -> Result<Selection> {
+pub fn show_menu(
+    window: HWND,
+    entries: &[String],
+    point: POINT,
+    history_only: bool,
+) -> Result<Selection> {
     unsafe {
-        let menu = Menu(CreatePopupMenu()?);
         let history = Menu(CreatePopupMenu()?);
         if entries.is_empty() {
             AppendMenuW(history.0, MF_STRING | MF_GRAYED, 0, w!("История пуста"))?;
@@ -117,11 +121,17 @@ pub fn show_menu(window: HWND, entries: &[String], point: POINT) -> Result<Selec
                 &HSTRING::from(label(entry)),
             )?;
         }
-        AppendMenuW(menu.0, MF_POPUP, history.0.0 as usize, w!("История"))?;
-        // The parent owns its submenu from this point.
-        std::mem::forget(history);
-        AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu.0, MF_STRING, EXIT, w!("Выход"))?;
+        let menu = if history_only {
+            history
+        } else {
+            let menu = Menu(CreatePopupMenu()?);
+            AppendMenuW(menu.0, MF_POPUP, history.0.0 as usize, w!("История"))?;
+            // The parent owns its submenu from this point.
+            std::mem::forget(history);
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+            AppendMenuW(menu.0, MF_STRING, EXIT, w!("Выход"))?;
+            menu
+        };
         let _ = SetForegroundWindow(window);
         let command = TrackPopupMenu(
             menu.0,
