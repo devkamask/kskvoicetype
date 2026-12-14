@@ -1,0 +1,4 @@
+[alias]
+t = "test --workspace --locked --offline --target x86_64-pc-windows-msvc"
+app = "run --release --locked --offline --target x86_64-pc-windows-msvc -p kskvoicetype"
+rel = "build --release --locked --offline --target x86_64-pc-windows-msvc -p kskvoicetype"

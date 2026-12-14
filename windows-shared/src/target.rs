@@ -192,25 +192,78 @@ fn unicode_events(unit: u16) -> [INPUT; 2] {
     })
 }
 
-pub fn send_text(text: &str) -> bool {
-    let events: Vec<_> = text
-        .encode_utf16()
-        .flat_map(|unit| match unit {
+const MODIFIERS: [(VIRTUAL_KEY, &str); 8] = [
+    (VK_LCONTROL, "LCtrl"),
+    (VK_RCONTROL, "RCtrl"),
+    (VK_LSHIFT, "LShift"),
+    (VK_RSHIFT, "RShift"),
+    (VK_LMENU, "LAlt"),
+    (VK_RMENU, "RAlt"),
+    (VK_LWIN, "LWin"),
+    (VK_RWIN, "RWin"),
+];
+// Виртуальная клавиша без назначения: одиночное отпускание Alt или Win открыло бы меню.
+const MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+pub struct Sent {
+    pub accepted: usize,
+    pub total: usize,
+    /// Модификаторы, отпущенные перед текстом.
+    pub released: Vec<&'static str>,
+}
+
+/// Отпускает зажатые модификаторы и набирает текст одним вызовом `SendInput`.
+pub fn send_text(text: &str) -> Sent {
+    let (held, released): (Vec<_>, Vec<_>) = MODIFIERS
+        .into_iter()
+        .filter(|(key, _)| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
+        .unzip();
+    let events = input_events(text, &held);
+    let accepted = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+    Sent {
+        accepted: accepted as usize,
+        total: events.len(),
+        released,
+    }
+}
+
+fn input_events(text: &str, held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
+    let mut events = Vec::new();
+    if held
+        .iter()
+        .any(|key| [VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN].contains(key))
+    {
+        events.extend([key_event(MASK, false), key_event(MASK, true)]);
+    }
+    events.extend(held.iter().map(|&key| key_event(key, true)));
+    for unit in text.encode_utf16() {
+        events.extend(match unit {
             // Chromium-based editors ignore Unicode packets for line breaks.
-            10 => [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_RETURN,
-                        dwFlags: flags,
-                        ..Default::default()
-                    },
-                },
-            }),
+            10 => [false, true].map(|up| key_event(VK_RETURN, up)),
             unit => unicode_events(unit),
-        })
-        .collect();
-    unsafe { SendInput(&events, size_of::<INPUT>() as i32) as usize == events.len() }
+        });
+    }
+    events
+}
+
+fn key_event(key: VIRTUAL_KEY, up: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if [VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN].contains(&key) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
 }
 
 pub fn copy(window: HWND, text: &str) -> windows::core::Result<()> {
@@ -241,5 +294,39 @@ pub fn copy(window: HWND, text: &str) -> windows::core::Result<()> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(text: &str, held: &[VIRTUAL_KEY]) -> Vec<(u16, u16, bool)> {
+        input_events(text, held)
+            .iter()
+            .map(|event| {
+                let key = unsafe { event.Anonymous.ki };
+                (key.wVk.0, key.wScan, key.dwFlags.contains(KEYEVENTF_KEYUP))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn releases_held_modifiers_before_the_text_and_masks_alt_and_win() {
+        let text = [(0, u16::from(b'a'), false), (0, u16::from(b'a'), true)];
+        let up = |key: VIRTUAL_KEY| (key.0, 0, true);
+        let mask = [(MASK.0, 0, false), up(MASK)];
+
+        assert_eq!(keys("a", &[]), text);
+        assert_eq!(
+            keys("a", &[VK_LCONTROL]),
+            [&[up(VK_LCONTROL)][..], &text].concat()
+        );
+        for key in [VK_LMENU, VK_RWIN] {
+            assert_eq!(
+                keys("a", &[VK_LCONTROL, key]),
+                [&mask[..], &[up(VK_LCONTROL), up(key)], &text].concat()
+            );
+        }
     }
 }

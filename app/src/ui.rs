@@ -1,6 +1,6 @@
 use crate::{
     config::{Config, Hotkey},
-    ctrl_space,
+    ctrl_space, debug_log,
     editor::{self, Geometry, Origin},
     placement,
     recognition::{self, Recording},
@@ -11,6 +11,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     error::Error,
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,14 +27,16 @@ use windows::{
         },
         Graphics::Gdi::*,
         System::{
-            Com::*, LibraryLoader::GetModuleHandleW, RemoteDesktop::*,
-            SystemInformation::GetTickCount, Threading::CreateMutexW,
+            Com::*, LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Threading::CreateMutexW,
         },
-        UI::{Accessibility::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::*, Input::KeyboardAndMouse::GetDoubleClickTime, Shell::NIN_SELECT,
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
-use windows_stand::{
+use windows_shared::{
     draft::{self, Draft},
     keyboard::{self, Chord, Input, Transition},
     target,
@@ -60,7 +63,7 @@ pub enum Event {
     Delivered(u64, bool),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Recording,
     Finishing,
@@ -73,13 +76,11 @@ struct Session {
     stop: StopCapture,
     cancelled: Arc<AtomicBool>,
     invalidated: Arc<AtomicBool>,
-    chord_pressed: Arc<AtomicBool>,
     monitor: HMONITOR,
     fallback: Geometry,
     geometry: Option<Geometry>,
     audio_ready: bool,
     started: Instant,
-    input_time: u32,
 }
 
 impl Session {
@@ -114,6 +115,7 @@ struct App {
     panel_open: bool,
     repaint_pending: bool,
     menu_open: bool,
+    menu_closed: Option<Instant>,
     hide_at: Option<Instant>,
     sequence: u64,
     title: &'static str,
@@ -138,29 +140,37 @@ impl App {
             {
                 let chord = self.chord.as_mut().unwrap();
                 let transition = chord.update(scan, device, pressed);
-                let held = chord.any_pressed();
-                self.chord_changed(window, transition, held, unsafe { GetMessageTime() } as u32);
+                self.chord_changed(window, transition);
             }
             Ok(Input::Key { scan, .. })
                 if self.chord.is_none() && ctrl_space::raw_chord_key(scan) => {}
-            Ok(Input::Key { pressed: true, .. } | Input::MouseButtons) => self.invalidate(),
+            Ok(Input::Key {
+                scan,
+                device,
+                pressed: true,
+            }) => {
+                // У впрыснутых Unicode-пакетов scan равен самому символу: его не пишем.
+                if device == 0 {
+                    self.invalidate(format_args!("raw key injected"));
+                } else {
+                    self.invalidate(format_args!("raw key scan={scan:#x}"));
+                }
+            }
+            Ok(Input::MouseButtons) => self.invalidate(format_args!("mouse button")),
             Ok(_) => {}
             Err(_) => self.cancel(window),
         }
     }
 
-    fn chord_changed(&mut self, window: HWND, transition: Transition, held: bool, time: u32) {
-        if let Some(session) = &self.session {
-            session.chord_pressed.store(held, Ordering::Release);
-        }
+    fn chord_changed(&mut self, window: HWND, transition: Transition) {
         match transition {
-            Transition::Start => self.start(window, time),
+            Transition::Start => self.start(window),
             Transition::Stop => self.stop(window),
             Transition::None => {}
         }
     }
 
-    fn start(&mut self, window: HWND, input_time: u32) {
+    fn start(&mut self, window: HWND) {
         if !self.ready || self.session.is_some() || self.menu_open {
             return;
         }
@@ -173,6 +183,15 @@ impl App {
         };
         self.sequence += 1;
         let id = self.sequence;
+        debug_log::write(
+            id,
+            format_args!(
+                "старт: window={:#x} focus={:#x} caret={}",
+                origin.window,
+                origin.focus.unwrap_or(0),
+                origin.caret.is_some()
+            ),
+        );
         let cancelled = Arc::new(AtomicBool::new(false));
         let invalidated = Arc::new(AtomicBool::new(false));
         if self
@@ -185,6 +204,7 @@ impl App {
             .is_err()
         {
             self.tray.status("Распознавание недоступно");
+            debug_log::write(id, format_args!("итог: распознавание недоступно"));
             return;
         }
         self.hide(window);
@@ -197,7 +217,6 @@ impl App {
             stop,
             cancelled,
             invalidated: invalidated.clone(),
-            chord_pressed: Arc::new(AtomicBool::new(true)),
             monitor,
             fallback: Geometry {
                 field: None,
@@ -206,7 +225,6 @@ impl App {
             geometry: None,
             audio_ready: false,
             started: Instant::now(),
-            input_time,
         };
         if self
             .editor
@@ -241,9 +259,18 @@ impl App {
         self.repaint(window);
     }
 
-    fn invalidate(&self) {
-        if let Some(session) = &self.session {
-            session.invalidated.store(true, Ordering::Release);
+    fn invalidate(&self, source: fmt::Arguments<'_>) {
+        if let Some(session) = &self.session
+            && !session.invalidated.swap(true, Ordering::AcqRel)
+        {
+            debug_log::write(
+                session.id,
+                format_args!(
+                    "инвалидация: {source}, +{} мс от старта, фаза {:?}",
+                    session.started.elapsed().as_millis(),
+                    session.phase
+                ),
+            );
         }
     }
 
@@ -257,6 +284,7 @@ impl App {
             let _ = session.stop.signal();
             let _ = self.editor.send(editor::Command::Forget(session.id));
             self.tray.status("Готово");
+            debug_log::write(session.id, format_args!("итог: сессия отменена"));
         }
         self.hide(window);
     }
@@ -372,26 +400,32 @@ impl App {
                 self.session = None;
                 self.tray.status("Готово");
                 self.hide(window);
+                debug_log::write(id, format_args!("итог: пусто"));
                 return;
             }
             Ok(text) => text,
         };
         save_history(&mut self.history, self.history_limit, text.clone());
+        debug_log::write(
+            id,
+            format_args!("распознано символов: {}", text.chars().count()),
+        );
         self.text.clone_from(&text);
         let session = self.session.as_mut().unwrap();
         session.phase = Phase::Delivering;
         if session.invalidated.load(Ordering::Acquire) {
+            debug_log::write(id, format_args!("Deliver не запрошен: invalidated"));
             let _ = self.editor.send(editor::Command::Forget(id));
             self.delivery_done(window, false);
         } else if self
             .editor
-            .send(editor::Command::Deliver(
-                id,
-                text,
-                session.chord_pressed.clone(),
-            ))
+            .send(editor::Command::Deliver(id, text))
             .is_err()
         {
+            debug_log::write(
+                id,
+                format_args!("Deliver не запрошен: поток редактора закрыт"),
+            );
             self.delivery_done(window, false);
         }
         self.repaint(window);
@@ -399,6 +433,17 @@ impl App {
 
     fn delivery_done(&mut self, window: HWND, sent: bool) {
         let session = self.session.take().unwrap();
+        debug_log::write(
+            session.id,
+            format_args!(
+                "итог: {}",
+                if sent {
+                    "вставлено"
+                } else {
+                    "в историю"
+                }
+            ),
+        );
         if sent {
             self.tray.status("Готово");
             self.hide(window);
@@ -420,6 +465,7 @@ impl App {
             session.invalidated.store(true, Ordering::Release);
             let _ = session.stop.signal();
             let _ = self.editor.send(editor::Command::Forget(session.id));
+            debug_log::write(session.id, format_args!("итог: ошибка диктовки"));
         }
         self.title = "Ошибка диктовки";
         self.text = error.to_owned();
@@ -455,6 +501,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             return Err("KskVoiceType уже запущен".into());
         }
         let config = Config::load()?;
+        debug_log::init(config.debug_log);
+        debug_log::write(
+            0,
+            format_args!("запуск версии {}", env!("CARGO_PKG_VERSION")),
+        );
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let result = run_window(config);
         CoUninitialize();
@@ -533,8 +584,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
     draft.watch_theme(window)?;
     let tray = Tray::new(window, instance).map_err(|error| format!("Значок трея: {error}"))?;
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let foreground = event_hook(EVENT_SYSTEM_FOREGROUND)?;
-    let focus = event_hook(EVENT_OBJECT_FOCUS)?;
+    let foreground = foreground_hook()?;
     let (sender, events) = mpsc::channel();
     let (recorder, recognition_worker) = recognition::spawn(sender.clone())?;
     let (editor, editor_worker) = editor::spawn(sender)?;
@@ -557,6 +607,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
             panel_open: false,
             repaint_pending: false,
             menu_open: false,
+            menu_closed: None,
             hide_at: None,
             sequence: 0,
             title: "",
@@ -570,7 +621,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
             app.cancel(window);
         }
     });
-    drop((foreground, focus, keyboard_hook));
+    drop((foreground, keyboard_hook));
     let _ = recognition_worker.join();
     let _ = editor_worker.join();
     result
@@ -604,13 +655,13 @@ impl Drop for Hook {
     }
 }
 
-fn event_hook(event: u32) -> windows::core::Result<Hook> {
+fn foreground_hook() -> windows::core::Result<Hook> {
     let hook = unsafe {
         SetWinEventHook(
-            event,
-            event,
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
             None,
-            Some(focus_changed),
+            Some(foreground_changed),
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
@@ -623,28 +674,20 @@ fn event_hook(event: u32) -> windows::core::Result<Hook> {
     }
 }
 
-unsafe extern "system" fn focus_changed(
+unsafe extern "system" fn foreground_changed(
     _: HWINEVENTHOOK,
-    event: u32,
+    _: u32,
     hwnd: HWND,
     _: i32,
     _: i32,
     _: u32,
-    time: u32,
+    _: u32,
 ) {
-    let now = unsafe { GetTickCount() };
     APP.with(|cell| {
         if let Ok(app) = cell.try_borrow()
             && let Some(app) = app.as_ref()
         {
-            if let Some(session) = app.session.as_ref()
-                && now.wrapping_sub(time) <= now.wrapping_sub(session.input_time)
-            {
-                app.invalidate();
-            }
-            if event == EVENT_SYSTEM_FOREGROUND {
-                let _ = app.editor.send(editor::Command::WarmFocus(hwnd.0 as usize));
-            }
+            let _ = app.editor.send(editor::Command::WarmFocus(hwnd.0 as usize));
         }
     });
 }
@@ -653,24 +696,30 @@ fn primary_monitor() -> HMONITOR {
     unsafe { MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY) }
 }
 
-fn open_menu(window: HWND, point: POINT) {
+fn open_menu(window: HWND, point: POINT, history_only: bool) {
     let entries = APP.with(|cell| {
         let mut app = cell.try_borrow_mut().ok()?;
         let app = app.as_mut()?;
-        if app.menu_open {
+        // Второй клик двойного щелчка сначала закрывает меню, а потом присылает NIN_SELECT.
+        let double_click = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+        let just_closed = app
+            .menu_closed
+            .is_some_and(|closed| closed.elapsed() < double_click);
+        if app.menu_open || (history_only && just_closed) {
             return None;
         }
-        app.invalidate();
+        app.invalidate(format_args!("меню трея"));
         app.menu_open = true;
         Some(app.history.iter().cloned().collect::<Vec<_>>())
     });
     let Some(entries) = entries else {
         return;
     };
-    let selection = tray::show_menu(window, &entries, point);
+    let selection = tray::show_menu(window, &entries, point, history_only);
     APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             app.menu_open = false;
+            app.menu_closed = Some(Instant::now());
             match selection {
                 Ok(tray::Selection::Copy(index)) => {
                     let message = if target::copy(window, &entries[index]).is_ok() {
@@ -716,7 +765,8 @@ unsafe extern "system" fn window_proc(
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
-            tray::CALLBACK if lparam.0 as u16 as u32 == WM_CONTEXTMENU => {
+            tray::CALLBACK if matches!(lparam.0 as u16 as u32, WM_CONTEXTMENU | NIN_SELECT) => {
+                let history_only = lparam.0 as u16 as u32 == NIN_SELECT;
                 let mut point = POINT {
                     x: wparam.0 as i16 as i32,
                     y: (wparam.0 >> 16) as i16 as i32,
@@ -724,7 +774,7 @@ unsafe extern "system" fn window_proc(
                 if point.x == -1 && point.y == -1 {
                     let _ = GetCursorPos(&mut point);
                 }
-                open_menu(window, point);
+                open_menu(window, point, history_only);
                 return LRESULT(0);
             }
             _ => {}
@@ -740,18 +790,18 @@ unsafe extern "system" fn window_proc(
                 WM_INPUT => app.input(window, lparam),
                 ctrl_space::MESSAGE if !app.locked && app.chord.is_none() => {
                     use ctrl_space::Event::*;
-                    let (transition, held) = match wparam.0 {
-                        value if value == Start as usize => (Transition::Start, true),
-                        value if value == Stop as usize => (Transition::Stop, true),
-                        value if value == StopAndRelease as usize => (Transition::Stop, false),
-                        value if value == Release as usize => (Transition::None, false),
+                    let transition = match wparam.0 {
+                        value if value == Start as usize => Transition::Start,
+                        value if value == Stop as usize => Transition::Stop,
+                        value if value == StopAndRelease as usize => Transition::Stop,
+                        value if value == Release as usize => Transition::None,
                         value if value == OrdinarySpace as usize => {
-                            app.invalidate();
+                            app.invalidate(format_args!("обычный пробел"));
                             return true;
                         }
                         _ => return false,
                     };
-                    app.chord_changed(window, transition, held, lparam.0 as u32);
+                    app.chord_changed(window, transition);
                     return true;
                 }
                 WM_INPUT_DEVICE_CHANGE if wparam.0 as u32 == GIDC_REMOVAL => {
@@ -817,7 +867,6 @@ mod tests {
             stop: StopCapture::new().unwrap(),
             cancelled: Arc::default(),
             invalidated: Arc::default(),
-            chord_pressed: Arc::new(AtomicBool::new(true)),
             monitor: HMONITOR::default(),
             fallback: Geometry {
                 field: None,
@@ -826,7 +875,6 @@ mod tests {
             geometry: None,
             audio_ready: false,
             started,
-            input_time: 0,
         };
         let deadline = started + POSITION_WAIT;
         session.mark_audio_ready(1);

@@ -1,4 +1,4 @@
 /.local/
 /target/
-/windows-stand/target/
+/windows-shared/target/
 /docs/.obsidian/

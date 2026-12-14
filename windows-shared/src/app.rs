@@ -17,7 +17,7 @@ use crate::{
     draft::{self, Draft},
     target::{self, Target},
 };
-use windows_stand::keyboard::{self, Chord as Shifts, Input, Transition};
+use windows_shared::keyboard::{self, Chord as Shifts, Input, Transition};
 
 const FINAL: &str = "Проверь pull request в GitHub.";
 const HYPOTHESES: &[&str] = &[

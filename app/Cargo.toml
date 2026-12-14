@@ -1,15 +1,17 @@
 [package]
 name = "kskvoicetype"
-version = "1.0.0"
+version = "1.1.0"
 license = "GPL-3.0-or-later"
 edition = "2024"
 publish = false
 
 [target.'cfg(windows)'.dependencies]
 asr-wav = { path = ".." }
-windows-stand = { path = "../windows-stand" }
+windows-shared = { path = "../windows-shared" }
 windows = { version = "0.62.2", features = [
+    "Win32_Security",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
 ] }

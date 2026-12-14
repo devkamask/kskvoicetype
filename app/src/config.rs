@@ -5,7 +5,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
-use windows_stand::keyboard::SHIFTS;
+use windows_shared::keyboard::SHIFTS;
 
 const DEFAULT: &str = "hotkey = \"Ctrl+Space\"\r\nhistory_limit = 5\r\n";
 
@@ -17,6 +17,7 @@ pub enum Hotkey {
 pub struct Config {
     pub hotkey: Hotkey,
     pub history_limit: usize,
+    pub debug_log: bool,
 }
 
 impl Config {
@@ -40,10 +41,11 @@ impl Config {
         load().map_err(|error| format!("{}: {error}", path.display()).into())
     }
 
-    // The app supports two flat TOML keys and an ASCII hotkey vocabulary.
+    // The app supports three flat TOML keys and an ASCII hotkey vocabulary.
     fn parse(text: &str) -> Result<Self, String> {
         let mut hotkey = None;
         let mut limit = None;
+        let mut debug_log = None;
         for (index, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let error = |reason| format!("строка {}: {reason}", index + 1);
             let line = raw.trim();
@@ -94,12 +96,24 @@ impl Config {
                             .map_err(|_| error("слишком большой history_limit"))?,
                     );
                 }
+                "debug_log" if debug_log.is_none() => {
+                    debug_log = Some(
+                        value
+                            .split('#')
+                            .next()
+                            .unwrap()
+                            .trim()
+                            .parse::<bool>()
+                            .map_err(|_| error("debug_log должен быть true или false"))?,
+                    );
+                }
                 _ => return Err(error("неизвестный или повторяющийся параметр")),
             }
         }
         Ok(Self {
             hotkey: hotkey.unwrap_or(Hotkey::CtrlSpace),
             history_limit: limit.unwrap_or(5),
+            debug_log: debug_log.unwrap_or(false),
         })
     }
 }
@@ -145,5 +159,14 @@ mod tests {
         assert_eq!(custom.history_limit, 2);
         assert!(Config::parse("hotkey = \"F8+F8\"").is_err());
         assert!(Config::parse("history_limit = 0").is_err());
+    }
+
+    #[test]
+    fn debug_log_is_off_unless_enabled() {
+        assert!(!Config::parse(DEFAULT).unwrap().debug_log);
+        assert!(Config::parse("debug_log = true # test").unwrap().debug_log);
+        assert!(!Config::parse("debug_log = false").unwrap().debug_log);
+        assert!(Config::parse("debug_log = 1").is_err());
+        assert!(Config::parse("debug_log = true\ndebug_log = true").is_err());
     }
 }
