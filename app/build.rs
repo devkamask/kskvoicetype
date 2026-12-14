@@ -14,12 +14,14 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::copy("assets/microphone.ico", out.join("microphone.ico"))
         .expect("stage the microphone ICO");
-    fs::copy("assets/app.manifest", out.join("app.manifest"))
-        .expect("stage the application manifest");
     let major = env!("CARGO_PKG_VERSION_MAJOR");
     let minor = env!("CARGO_PKG_VERSION_MINOR");
     let patch = env!("CARGO_PKG_VERSION_PATCH");
     let version = env!("CARGO_PKG_VERSION");
+    let manifest = fs::read_to_string("assets/app.manifest")
+        .expect("read the application manifest")
+        .replace("@VERSION@", &format!("{major}.{minor}.{patch}.0"));
+    fs::write(out.join("app.manifest"), manifest).expect("stage the application manifest");
     fs::write(
         out.join("app.rc"),
         format!(
