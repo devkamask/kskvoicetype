@@ -37,6 +37,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("KskVoiceType requires Windows 10 22H2 x64 or Windows 11 x64");
+    eprintln!("KskVoiceType requires Windows 10 1703 x64 or newer");
     std::process::exit(1);
 }
