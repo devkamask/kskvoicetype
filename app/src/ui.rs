@@ -148,10 +148,14 @@ impl App {
                 scan,
                 device,
                 pressed: true,
-            }) => self.invalidate(format_args!(
-                "raw key scan={scan:#x} injected={}",
-                device == 0
-            )),
+            }) => {
+                // У впрыснутых Unicode-пакетов scan равен самому символу: его не пишем.
+                if device == 0 {
+                    self.invalidate(format_args!("raw key injected"));
+                } else {
+                    self.invalidate(format_args!("raw key scan={scan:#x}"));
+                }
+            }
             Ok(Input::MouseButtons) => self.invalidate(format_args!("mouse button")),
             Ok(_) => {}
             Err(_) => self.cancel(window),
