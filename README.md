@@ -56,6 +56,8 @@ cargo build --release --locked --offline --target x86_64-pc-windows-msvc -p kskv
 
 Спасибо OpenAI за Codex. В работе над архитектурой и ревью участвовала **GPT-6.2 Astra**, в реализации — **GPT-6.2 Sol**. Владелец проекта вручную проверял пользовательские сценарии. На этапе rc.1 человеческое ревью исходного кода было поверхностным.
 
+После выпуска 1.0.0 проект продолжен с Claude (Anthropic).
+
 ## Лицензия
 
 KskVoiceType распространяется на условиях GPL-3.0-or-later. [Текст GPL v3](LICENSE) · [Сторонние компоненты](packaging/THIRD-PARTY.md)
