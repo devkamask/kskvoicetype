@@ -55,6 +55,7 @@ cargo build --release --locked --offline --target x86_64-pc-windows-msvc -p kskv
 - [Карта кода, расширение и тесты](docs/development.md)
 - [Архитектура и поведение при прерываниях](docs/architecture.md)
 - [План и критерии приёмки](docs/roadmap.md)
+- [Исследования](docs/research/)
 - [Подготовка окружения Windows](docs/setup-windows.md)
 - [Архив отчётов прошлых этапов](docs/history/README.md)
 
