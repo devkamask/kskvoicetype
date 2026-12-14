@@ -1,8 +1,12 @@
 [package]
-name = "windows-stand"
+name = "windows-shared"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[[bin]]
+name = "windows-stand"
+path = "src/main.rs"
 
 [dependencies]
 windows-numerics = "0.3.1"

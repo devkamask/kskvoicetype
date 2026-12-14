@@ -33,7 +33,7 @@ use windows::{
     },
     core::w,
 };
-use windows_stand::{
+use windows_shared::{
     draft::{self, Draft},
     keyboard::{self, Chord, Input, Transition},
     target,

@@ -5,7 +5,7 @@ use windows::Win32::{
     Graphics::Gdi::*,
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
-use windows_stand::draft::{COMPACT_HEIGHT, COMPACT_WIDTH};
+use windows_shared::draft::{COMPACT_HEIGHT, COMPACT_WIDTH};
 
 pub fn place(
     window: HWND,

@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-use windows_stand::{draft, target};
+use windows_shared::{draft, target};
 
 fn main() {
     if let Err(error) = app::run() {

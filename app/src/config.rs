@@ -5,7 +5,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
-use windows_stand::keyboard::SHIFTS;
+use windows_shared::keyboard::SHIFTS;
 
 const DEFAULT: &str = "hotkey = \"Ctrl+Space\"\r\nhistory_limit = 5\r\n";
 

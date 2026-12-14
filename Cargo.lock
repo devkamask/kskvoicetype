@@ -24,7 +24,7 @@ version = "1.0.0"
 dependencies = [
  "asr-wav",
  "windows",
- "windows-stand",
+ "windows-shared",
 ]
 
 [[package]]
@@ -159,7 +159,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-stand"
+name = "windows-shared"
 version = "0.1.0"
 dependencies = [
  "windows",
