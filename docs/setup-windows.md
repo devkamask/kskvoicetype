@@ -39,6 +39,6 @@ cargo test --workspace --locked --offline --target x86_64-pc-windows-msvc
 
 Что делать дальше: [сборка установщика](packaging.md), [карта кода и проверки](development.md).
 
-## Ограничение на этой машине
+## Установка на этой машине
 
-Установщик требует Windows 10 22H2 (`MinVersion=10.0.19045` в [KskVoiceType.iss](../packaging/KskVoiceType.iss)), поэтому на LTSC 2021 (19044) установка приложения не проверяется. Сборка и тесты при этом работают.
+После 1.0.0 установщик ставится на Windows 10 1703 и новее (`MinVersion=10.0.15063` в [KskVoiceType.iss](../packaging/KskVoiceType.iss)), в том числе на LTSC 2021 (19044). Установщик 1.0.0 требует 22H2 и сюда не ставится.
