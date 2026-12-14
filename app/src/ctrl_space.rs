@@ -153,7 +153,7 @@ fn handle(key: &KBDLLHOOKSTRUCT) -> bool {
                 Some(state.window),
                 MESSAGE,
                 WPARAM(event as usize),
-                LPARAM(key.time as isize),
+                LPARAM(0),
             )
         }
         .is_err()
