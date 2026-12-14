@@ -8,7 +8,7 @@
 
 ## Статус
 
-**1.0.0 для Windows 10 x64 версии 1703 и новее и Windows 11 x64.** Установщик включает запуск при входе текущего пользователя в Windows. По умолчанию для диктовки используется Ctrl+Пробел. При обновлении приложение сохраняет сочетание из существующего `config.toml`.
+**1.0.0 для Windows 10 22H2 x64 и Windows 11 x64.** Следующая версия будет ставиться на Windows 10 начиная с 1703. Установщик включает запуск при входе текущего пользователя в Windows. По умолчанию для диктовки используется Ctrl+Пробел. При обновлении приложение сохраняет сочетание из существующего `config.toml`.
 
 [Скачать установщик с GitHub](https://github.com/devkamask/kskvoicetype/releases/download/v1.0.0/KskVoiceType-1.0.0-Setup-Win10-11-x64.exe) · [Скачать установщик с Gitea](https://git.kamask.ru/KamaSK/KskVoiceType/releases/download/v1.0.0/KskVoiceType-1.0.0-Setup-Win10-11-x64.exe) · [История изменений](CHANGELOG.md)
 
