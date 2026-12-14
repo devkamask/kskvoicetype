@@ -1,5 +1,6 @@
-use crate::ui::Event;
+use crate::{debug_log, ui::Event};
 use std::{
+    fmt,
     mem::size_of,
     sync::{
         Arc,
@@ -18,12 +19,12 @@ use windows::{
     },
     core::BOOL,
 };
-use windows_shared::target::send_text;
+use windows_shared::target::send_text_counted;
 
 #[derive(Clone, Copy)]
 pub struct Origin {
     pub window: usize,
-    focus: Option<usize>,
+    pub focus: Option<usize>,
     pub caret: Option<RECT>,
 }
 
@@ -115,18 +116,34 @@ pub fn spawn(events: Sender<Event>) -> std::io::Result<(Sender<Command>, JoinHan
                     Command::Locate(id, origin, invalidated) => {
                         let element = focused_element(automation.as_ref(), origin);
                         let target = element
-                            .as_ref()
-                            .and_then(FocusedField::capture)
-                            .filter(|_| valid(origin, &invalidated));
-                        let _ = events.send(Event::Located(id, geometry(element.as_ref(), origin)));
-                        snapshot = target.map(|target| (id, origin, invalidated, target));
+                            .clone()
+                            .and_then(|element| FocusedField::capture(&element))
+                            .and_then(|target| check(origin, &invalidated).map(|()| target));
+                        let _ = events
+                            .send(Event::Located(id, geometry(element.as_ref().ok(), origin)));
+                        if debug_log::enabled() {
+                            log_located(id, &element, target.as_ref().err().copied());
+                        }
+                        snapshot = target.ok().map(|target| (id, origin, invalidated, target));
                     }
                     Command::Deliver(id, text, chord_pressed) => {
-                        let sent = snapshot.take().is_some_and(
-                            |(stored_id, origin, invalidated, target)| {
+                        let stored = snapshot.take();
+                        match &stored {
+                            None => {
+                                debug_log::write(id, format_args!("Deliver: отказ, нет снимка"))
+                            }
+                            Some((stored_id, ..)) if *stored_id != id => debug_log::write(
+                                id,
+                                format_args!("Deliver: отказ, снимок сессии #{stored_id}"),
+                            ),
+                            Some(_) => {}
+                        }
+                        let sent =
+                            stored.is_some_and(|(stored_id, origin, invalidated, target)| {
                                 stored_id == id
                                     && automation.as_ref().is_some_and(|automation| {
                                         deliver(
+                                            id,
                                             automation,
                                             &target,
                                             origin,
@@ -135,8 +152,7 @@ pub fn spawn(events: Sender<Event>) -> std::io::Result<(Sender<Command>, JoinHan
                                             &text,
                                         )
                                     })
-                            },
-                        );
+                            });
                         let _ = events.send(Event::Delivered(id, sent));
                     }
                     Command::Forget(id) => {
@@ -171,17 +187,62 @@ fn automation() -> windows::core::Result<IUIAutomation> {
 fn focused_element(
     automation: Option<&IUIAutomation>,
     origin: Origin,
-) -> Option<IUIAutomationElement> {
-    automation
-        .filter(|_| origin.matches())
-        .and_then(|automation| unsafe {
-            let element = automation.GetFocusedElement().ok()?;
-            element
-                .CurrentHasKeyboardFocus()
-                .ok()?
-                .as_bool()
-                .then_some(element)
-        })
+) -> Result<IUIAutomationElement, &'static str> {
+    let automation = automation.ok_or("UI Automation недоступна")?;
+    if !origin.matches() {
+        return Err("origin.matches()=false");
+    }
+    unsafe {
+        let element = automation
+            .GetFocusedElement()
+            .map_err(|_| "элемент не получен")?;
+        if !element
+            .CurrentHasKeyboardFocus()
+            .map_err(|_| "ошибка HasKeyboardFocus")?
+            .as_bool()
+        {
+            return Err("HasKeyboardFocus=false");
+        }
+        Ok(element)
+    }
+}
+
+// Только признаки элемента: имя и значение поля в журнал не попадают.
+fn describe(element: &IUIAutomationElement) -> String {
+    unsafe {
+        let class = element
+            .CurrentClassName()
+            .map_or_else(|_| "?".into(), |class| class.to_string());
+        let control = element.CurrentControlType().map_or(0, |control| control.0);
+        let selection = element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|pattern| pattern.GetSelection())
+            .and_then(|ranges| ranges.Length())
+            .map_or_else(|_| "нет".into(), |length| length.to_string());
+        format!("ClassName={class:?} ControlType={control} selection={selection}")
+    }
+}
+
+fn log_located(
+    id: u64,
+    element: &Result<IUIAutomationElement, &'static str>,
+    refusal: Option<&str>,
+) {
+    let element = element.as_ref().map_or_else(
+        |_| {
+            let now = Origin::capture();
+            format!(
+                "элемента нет, сейчас window={:#x} focus={:#x}",
+                now.window,
+                now.focus.unwrap_or(0)
+            )
+        },
+        describe,
+    );
+    match refusal {
+        None => debug_log::write(id, format_args!("Locate: поле захвачено; {element}")),
+        Some(reason) => debug_log::write(id, format_args!("Locate: отказ, {reason}; {element}")),
+    }
 }
 
 fn geometry(element: Option<&IUIAutomationElement>, origin: Origin) -> Geometry {
@@ -262,8 +323,14 @@ fn range_rectangle(range: &IUIAutomationTextRange) -> Option<RECT> {
     }
 }
 
-fn valid(origin: Origin, invalidated: &AtomicBool) -> bool {
-    !invalidated.load(Ordering::Acquire) && origin.matches()
+fn check(origin: Origin, invalidated: &AtomicBool) -> Result<(), &'static str> {
+    if invalidated.load(Ordering::Acquire) {
+        Err("invalidated")
+    } else if !origin.matches() {
+        Err("origin.matches()=false")
+    } else {
+        Ok(())
+    }
 }
 
 struct FocusedField {
@@ -272,13 +339,28 @@ struct FocusedField {
 }
 
 impl FocusedField {
-    fn capture(element: &IUIAutomationElement) -> Option<Self> {
+    fn capture(element: &IUIAutomationElement) -> Result<Self, &'static str> {
         unsafe {
-            if !element.CurrentHasKeyboardFocus().ok()?.as_bool()
-                || !element.CurrentIsEnabled().ok()?.as_bool()
-                || element.CurrentIsPassword().ok()?.as_bool()
+            if !element
+                .CurrentHasKeyboardFocus()
+                .map_err(|_| "ошибка HasKeyboardFocus")?
+                .as_bool()
             {
-                return None;
+                return Err("нет фокуса");
+            }
+            if !element
+                .CurrentIsEnabled()
+                .map_err(|_| "ошибка IsEnabled")?
+                .as_bool()
+            {
+                return Err("disabled");
+            }
+            if element
+                .CurrentIsPassword()
+                .map_err(|_| "ошибка IsPassword")?
+                .as_bool()
+            {
+                return Err("password");
             }
             // Modern Notepad's RichEdit control can corrupt a Unicode input batch
             // even when SendInput reports success. Leave the phrase in history.
@@ -286,7 +368,7 @@ impl FocusedField {
                 .CurrentClassName()
                 .is_ok_and(|class| class.to_string() == "RichEditD2DPT")
             {
-                return None;
+                return Err("RichEditD2DPT");
             }
 
             let selection = (|| {
@@ -295,36 +377,43 @@ impl FocusedField {
                 let ranges = pattern.GetSelection().ok()?;
                 (ranges.Length().ok()? == 1).then(|| ranges.GetElement(0).ok())?
             })();
-            let editable = element
+            match element
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .and_then(|value| value.CurrentIsReadOnly())
-                .map(|read_only| !read_only.as_bool())
-                .unwrap_or_else(|_| {
-                    selection.as_ref().is_some_and(|range| {
-                        range
-                            .GetAttributeValue(UIA_IsReadOnlyAttributeId)
-                            .is_ok_and(|value| {
-                                let value = &*value.Anonymous.Anonymous;
-                                value.vt == VT_BOOL && value.Anonymous.boolVal.0 == 0
-                            })
-                    })
-                });
-            editable.then(|| Self {
+            {
+                Ok(read_only) if read_only.as_bool() => return Err("read-only (ValuePattern)"),
+                Ok(_) => {}
+                Err(_) => {
+                    const UNKNOWN: &str = "не удалось определить editable";
+                    let value = selection
+                        .as_ref()
+                        .and_then(|range| range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok())
+                        .ok_or(UNKNOWN)?;
+                    let value = &*value.Anonymous.Anonymous;
+                    if value.vt != VT_BOOL {
+                        return Err(UNKNOWN);
+                    }
+                    if value.Anonymous.boolVal.0 != 0 {
+                        return Err("read-only (TextPattern)");
+                    }
+                }
+            }
+            Ok(Self {
                 element: element.clone(),
                 selection,
             })
         }
     }
 
-    fn matches(&self, automation: &IUIAutomation, origin: Origin) -> Option<Self> {
+    fn matches(&self, automation: &IUIAutomation, origin: Origin) -> Result<Self, &'static str> {
         let current = Self::capture(&focused_element(Some(automation), origin)?)?;
         unsafe {
             if !automation
                 .CompareElements(&self.element, &current.element)
-                .ok()?
+                .map_err(|_| "ошибка CompareElements")?
                 .as_bool()
             {
-                return None;
+                return Err("элемент другой");
             }
             let same_selection = match (&self.selection, &current.selection) {
                 (Some(original), Some(current)) => {
@@ -335,7 +424,11 @@ impl FocusedField {
                 (None, None) => true,
                 _ => false,
             };
-            same_selection.then_some(current)
+            if same_selection {
+                Ok(current)
+            } else {
+                Err("selection сдвинулся, появился или исчез")
+            }
         }
     }
 
@@ -361,6 +454,7 @@ impl FocusedField {
 }
 
 fn deliver(
+    id: u64,
     automation: &IUIAutomation,
     target: &FocusedField,
     origin: Origin,
@@ -372,44 +466,77 @@ fn deliver(
     let contains_line_break = text.contains('\n');
     let deadline = Instant::now() + Duration::from_millis(1500);
     let input_blocked =
-        || chord_pressed.load(Ordering::Acquire) || modifiers_down(contains_line_break);
+        || chord_pressed.load(Ordering::Acquire) || !modifiers_down(contains_line_break).is_empty();
+    let refuse = |reason: fmt::Arguments<'_>| {
+        debug_log::write(id, format_args!("Deliver: отказ, {reason}"));
+        false
+    };
     loop {
-        if !valid(origin, invalidated) {
-            return false;
+        if let Err(reason) = check(origin, invalidated) {
+            return refuse(format_args!("{reason}"));
         }
         if input_blocked() {
             // A modifier may briefly remain active after the recording ends.
             // Keep the completed phrase in history if it stays down.
             if Instant::now() >= deadline {
-                return false;
+                return refuse(format_args!(
+                    "таймаут модификаторов: сочетание={} клавиши={:?}",
+                    chord_pressed.load(Ordering::Acquire),
+                    modifiers_down(contains_line_break)
+                ));
             }
             thread::sleep(Duration::from_millis(10));
             continue;
         }
 
-        let Some(current) = target.matches(automation, origin) else {
-            return false;
+        let current = match target.matches(automation, origin) {
+            Ok(current) => current,
+            Err(reason) => {
+                if debug_log::enabled() {
+                    let focused = unsafe { automation.GetFocusedElement() }.map_or_else(
+                        |_| "элемент не получен".into(),
+                        |element| describe(&element),
+                    );
+                    debug_log::write(id, format_args!("Deliver: сейчас в фокусе {focused}"));
+                }
+                return refuse(format_args!("target.matches: {reason}"));
+            }
         };
-        if !safe_to_type(&text, !contains_line_break || current.is_multiline())
-            || !valid(origin, invalidated)
-        {
-            return false;
+        if !safe_to_type(&text, !contains_line_break || current.is_multiline()) {
+            return refuse(format_args!(
+                "safe_to_type=false, переносы строк: {contains_line_break}"
+            ));
+        }
+        if let Err(reason) = check(origin, invalidated) {
+            return refuse(format_args!("{reason}"));
         }
         if input_blocked() {
             continue;
         }
         // A partial SendInput may already have reached the editor. Never replay it.
-        return send_text(&text);
+        let (accepted, total) = send_text_counted(&text);
+        debug_log::write(
+            id,
+            format_args!("Deliver: send_text принял {accepted} из {total} событий"),
+        );
+        return accepted == total;
     }
 }
 
-fn modifiers_down(contains_line_break: bool) -> bool {
+fn modifiers_down(contains_line_break: bool) -> Vec<&'static str> {
     // Unicode packets carry the character itself. Only the Enter key used for
     // line breaks can be reinterpreted by the target while Shift is active.
-    [VK_MENU, VK_CONTROL, VK_LWIN, VK_RWIN]
-        .into_iter()
-        .chain(contains_line_break.then_some(VK_SHIFT))
-        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
+    [
+        (VK_MENU, "Alt"),
+        (VK_CONTROL, "Ctrl"),
+        (VK_LWIN, "LWin"),
+        (VK_RWIN, "RWin"),
+    ]
+    .into_iter()
+    .chain(contains_line_break.then_some((VK_SHIFT, "Shift")))
+    .filter(|(key, _)| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
+    .map(|(_, name)| name)
+    .collect()
 }
 
 fn safe_to_type(text: &str, multiline: bool) -> bool {

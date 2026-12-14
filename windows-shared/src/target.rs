@@ -193,6 +193,12 @@ fn unicode_events(unit: u16) -> [INPUT; 2] {
 }
 
 pub fn send_text(text: &str) -> bool {
+    let (accepted, total) = send_text_counted(text);
+    accepted == total
+}
+
+/// Как `send_text`, но возвращает, сколько событий принято и сколько отправлялось.
+pub fn send_text_counted(text: &str) -> (usize, usize) {
     let events: Vec<_> = text
         .encode_utf16()
         .flat_map(|unit| match unit {
@@ -210,7 +216,8 @@ pub fn send_text(text: &str) -> bool {
             unit => unicode_events(unit),
         })
         .collect();
-    unsafe { SendInput(&events, size_of::<INPUT>() as i32) as usize == events.len() }
+    let accepted = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+    (accepted as usize, events.len())
 }
 
 pub fn copy(window: HWND, text: &str) -> windows::core::Result<()> {
