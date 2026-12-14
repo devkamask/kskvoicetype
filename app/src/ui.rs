@@ -27,8 +27,7 @@ use windows::{
         },
         Graphics::Gdi::*,
         System::{
-            Com::*, LibraryLoader::GetModuleHandleW, RemoteDesktop::*,
-            SystemInformation::GetTickCount, Threading::CreateMutexW,
+            Com::*, LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Threading::CreateMutexW,
         },
         UI::{Accessibility::*, WindowsAndMessaging::*},
     },
@@ -74,13 +73,11 @@ struct Session {
     stop: StopCapture,
     cancelled: Arc<AtomicBool>,
     invalidated: Arc<AtomicBool>,
-    chord_pressed: Arc<AtomicBool>,
     monitor: HMONITOR,
     fallback: Geometry,
     geometry: Option<Geometry>,
     audio_ready: bool,
     started: Instant,
-    input_time: u32,
 }
 
 impl Session {
@@ -139,8 +136,7 @@ impl App {
             {
                 let chord = self.chord.as_mut().unwrap();
                 let transition = chord.update(scan, device, pressed);
-                let held = chord.any_pressed();
-                self.chord_changed(window, transition, held, unsafe { GetMessageTime() } as u32);
+                self.chord_changed(window, transition);
             }
             Ok(Input::Key { scan, .. })
                 if self.chord.is_none() && ctrl_space::raw_chord_key(scan) => {}
@@ -162,18 +158,15 @@ impl App {
         }
     }
 
-    fn chord_changed(&mut self, window: HWND, transition: Transition, held: bool, time: u32) {
-        if let Some(session) = &self.session {
-            session.chord_pressed.store(held, Ordering::Release);
-        }
+    fn chord_changed(&mut self, window: HWND, transition: Transition) {
         match transition {
-            Transition::Start => self.start(window, time),
+            Transition::Start => self.start(window),
             Transition::Stop => self.stop(window),
             Transition::None => {}
         }
     }
 
-    fn start(&mut self, window: HWND, input_time: u32) {
+    fn start(&mut self, window: HWND) {
         if !self.ready || self.session.is_some() || self.menu_open {
             return;
         }
@@ -220,7 +213,6 @@ impl App {
             stop,
             cancelled,
             invalidated: invalidated.clone(),
-            chord_pressed: Arc::new(AtomicBool::new(true)),
             monitor,
             fallback: Geometry {
                 field: None,
@@ -229,7 +221,6 @@ impl App {
             geometry: None,
             audio_ready: false,
             started: Instant::now(),
-            input_time,
         };
         if self
             .editor
@@ -424,11 +415,7 @@ impl App {
             self.delivery_done(window, false);
         } else if self
             .editor
-            .send(editor::Command::Deliver(
-                id,
-                text,
-                session.chord_pressed.clone(),
-            ))
+            .send(editor::Command::Deliver(id, text))
             .is_err()
         {
             debug_log::write(
@@ -593,8 +580,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
     draft.watch_theme(window)?;
     let tray = Tray::new(window, instance).map_err(|error| format!("Значок трея: {error}"))?;
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let foreground = event_hook(EVENT_SYSTEM_FOREGROUND)?;
-    let focus = event_hook(EVENT_OBJECT_FOCUS)?;
+    let foreground = foreground_hook()?;
     let (sender, events) = mpsc::channel();
     let (recorder, recognition_worker) = recognition::spawn(sender.clone())?;
     let (editor, editor_worker) = editor::spawn(sender)?;
@@ -630,7 +616,7 @@ fn run_app(window: HWND, instance: HINSTANCE, config: Config) -> Result<(), Box<
             app.cancel(window);
         }
     });
-    drop((foreground, focus, keyboard_hook));
+    drop((foreground, keyboard_hook));
     let _ = recognition_worker.join();
     let _ = editor_worker.join();
     result
@@ -664,13 +650,13 @@ impl Drop for Hook {
     }
 }
 
-fn event_hook(event: u32) -> windows::core::Result<Hook> {
+fn foreground_hook() -> windows::core::Result<Hook> {
     let hook = unsafe {
         SetWinEventHook(
-            event,
-            event,
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
             None,
-            Some(focus_changed),
+            Some(foreground_changed),
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
@@ -683,36 +669,20 @@ fn event_hook(event: u32) -> windows::core::Result<Hook> {
     }
 }
 
-unsafe extern "system" fn focus_changed(
+unsafe extern "system" fn foreground_changed(
     _: HWINEVENTHOOK,
-    event: u32,
+    _: u32,
     hwnd: HWND,
     _: i32,
     _: i32,
     _: u32,
-    time: u32,
+    _: u32,
 ) {
-    let now = unsafe { GetTickCount() };
     APP.with(|cell| {
         if let Ok(app) = cell.try_borrow()
             && let Some(app) = app.as_ref()
         {
-            if let Some(session) = app.session.as_ref()
-                && now.wrapping_sub(time) <= now.wrapping_sub(session.input_time)
-            {
-                let kind = if event == EVENT_SYSTEM_FOREGROUND {
-                    "foreground"
-                } else {
-                    "focus event"
-                };
-                app.invalidate(format_args!(
-                    "{kind} event={event:#x} hwnd={:#x}",
-                    hwnd.0 as usize
-                ));
-            }
-            if event == EVENT_SYSTEM_FOREGROUND {
-                let _ = app.editor.send(editor::Command::WarmFocus(hwnd.0 as usize));
-            }
+            let _ = app.editor.send(editor::Command::WarmFocus(hwnd.0 as usize));
         }
     });
 }
@@ -808,18 +778,18 @@ unsafe extern "system" fn window_proc(
                 WM_INPUT => app.input(window, lparam),
                 ctrl_space::MESSAGE if !app.locked && app.chord.is_none() => {
                     use ctrl_space::Event::*;
-                    let (transition, held) = match wparam.0 {
-                        value if value == Start as usize => (Transition::Start, true),
-                        value if value == Stop as usize => (Transition::Stop, true),
-                        value if value == StopAndRelease as usize => (Transition::Stop, false),
-                        value if value == Release as usize => (Transition::None, false),
+                    let transition = match wparam.0 {
+                        value if value == Start as usize => Transition::Start,
+                        value if value == Stop as usize => Transition::Stop,
+                        value if value == StopAndRelease as usize => Transition::Stop,
+                        value if value == Release as usize => Transition::None,
                         value if value == OrdinarySpace as usize => {
                             app.invalidate(format_args!("обычный пробел"));
                             return true;
                         }
                         _ => return false,
                     };
-                    app.chord_changed(window, transition, held, lparam.0 as u32);
+                    app.chord_changed(window, transition);
                     return true;
                 }
                 WM_INPUT_DEVICE_CHANGE if wparam.0 as u32 == GIDC_REMOVAL => {
@@ -885,7 +855,6 @@ mod tests {
             stop: StopCapture::new().unwrap(),
             cancelled: Arc::default(),
             invalidated: Arc::default(),
-            chord_pressed: Arc::new(AtomicBool::new(true)),
             monitor: HMONITOR::default(),
             fallback: Geometry {
                 field: None,
@@ -894,7 +863,6 @@ mod tests {
             geometry: None,
             audio_ready: false,
             started,
-            input_time: 0,
         };
         let deadline = started + POSITION_WAIT;
         session.mark_audio_ready(1);

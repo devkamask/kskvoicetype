@@ -40,10 +40,6 @@ impl Chord {
         self.down.clear();
     }
 
-    pub fn any_pressed(&self) -> bool {
-        !self.down.is_empty()
-    }
-
     fn held(&self) -> bool {
         self.keys
             .iter()
@@ -122,12 +118,22 @@ pub fn read(data: LPARAM) -> Result<Input> {
         }
         Ok(match RID_DEVICE_INFO_TYPE(input.header.dwType) {
             RIM_TYPEKEYBOARD => decode_key(input.data.keyboard, input.header.hDevice.0 as usize),
-            RIM_TYPEMOUSE if input.data.mouse.Anonymous.Anonymous.usButtonFlags != 0 => {
+            RIM_TYPEMOUSE if button_pressed(input.data.mouse.Anonymous.Anonymous.usButtonFlags) => {
                 Input::MouseButtons
             }
             _ => Input::Other,
         })
     }
+}
+
+// Только нажатия: колесо и отпускание кнопки каретку не переносят.
+fn button_pressed(flags: u16) -> bool {
+    let presses = RI_MOUSE_BUTTON_1_DOWN
+        | RI_MOUSE_BUTTON_2_DOWN
+        | RI_MOUSE_BUTTON_3_DOWN
+        | RI_MOUSE_BUTTON_4_DOWN
+        | RI_MOUSE_BUTTON_5_DOWN;
+    u32::from(flags) & presses != 0
 }
 
 fn decode_key(key: RAWKEYBOARD, device: usize) -> Input {
@@ -187,18 +193,24 @@ mod tests {
     }
 
     #[test]
+    fn counts_only_mouse_button_presses() {
+        assert!(button_pressed(RI_MOUSE_BUTTON_1_DOWN as u16));
+        assert!(button_pressed(RI_MOUSE_BUTTON_5_DOWN as u16));
+        assert!(!button_pressed(RI_MOUSE_BUTTON_1_UP as u16));
+        assert!(!button_pressed(RI_MOUSE_WHEEL as u16));
+        assert!(!button_pressed(0));
+    }
+
+    #[test]
     fn can_start_again_with_the_other_shift_still_down() {
         let [left, right] = SHIFTS;
         let mut chord = Chord::default();
         assert_eq!(chord.update(right, 1, true), Transition::None);
-        assert!(chord.any_pressed());
         for _ in 0..2 {
             assert_eq!(chord.update(left, 1, true), Transition::Start);
             assert_eq!(chord.update(left, 1, true), Transition::None);
             assert_eq!(chord.update(left, 1, false), Transition::Stop);
-            assert!(chord.any_pressed());
         }
         assert_eq!(chord.update(right, 1, false), Transition::None);
-        assert!(!chord.any_pressed());
     }
 }

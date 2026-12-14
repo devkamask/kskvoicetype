@@ -8,18 +8,18 @@ use std::{
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT},
         Graphics::Gdi::ClientToScreen,
-        System::{Com::*, Ole::*, Variant::VT_BOOL},
-        UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        Security::*,
+        System::{Com::*, Ole::*, Threading::*, Variant::VT_BOOL},
+        UI::{Accessibility::*, WindowsAndMessaging::*},
     },
     core::BOOL,
 };
-use windows_shared::target::send_text_counted;
+use windows_shared::target::send_text;
 
 #[derive(Clone, Copy)]
 pub struct Origin {
@@ -90,7 +90,7 @@ pub struct Geometry {
 pub enum Command {
     WarmFocus(usize),
     Locate(u64, Origin, Arc<AtomicBool>),
-    Deliver(u64, String, Arc<AtomicBool>),
+    Deliver(u64, String),
     Forget(u64),
 }
 
@@ -115,18 +115,14 @@ pub fn spawn(events: Sender<Event>) -> std::io::Result<(Sender<Command>, JoinHan
                     }
                     Command::Locate(id, origin, invalidated) => {
                         let element = focused_element(automation.as_ref(), origin);
-                        let target = element
-                            .clone()
-                            .and_then(|element| FocusedField::capture(&element))
-                            .and_then(|target| check(origin, &invalidated).map(|()| target));
                         let _ = events
                             .send(Event::Located(id, geometry(element.as_ref().ok(), origin)));
                         if debug_log::enabled() {
-                            log_located(id, &element, target.as_ref().err().copied());
+                            log_uia(id, "Locate", &element);
                         }
-                        snapshot = target.ok().map(|target| (id, origin, invalidated, target));
+                        snapshot = Some((id, origin, invalidated, element.ok()));
                     }
-                    Command::Deliver(id, text, chord_pressed) => {
+                    Command::Deliver(id, text) => {
                         let stored = snapshot.take();
                         match &stored {
                             None => {
@@ -139,19 +135,16 @@ pub fn spawn(events: Sender<Event>) -> std::io::Result<(Sender<Command>, JoinHan
                             Some(_) => {}
                         }
                         let sent =
-                            stored.is_some_and(|(stored_id, origin, invalidated, target)| {
+                            stored.is_some_and(|(stored_id, origin, invalidated, element)| {
                                 stored_id == id
-                                    && automation.as_ref().is_some_and(|automation| {
-                                        deliver(
-                                            id,
-                                            automation,
-                                            &target,
-                                            origin,
-                                            &invalidated,
-                                            &chord_pressed,
-                                            &text,
-                                        )
-                                    })
+                                    && deliver(
+                                        id,
+                                        automation.as_ref(),
+                                        element.as_ref(),
+                                        origin,
+                                        &invalidated,
+                                        &text,
+                                    )
                             });
                         let _ = events.send(Event::Delivered(id, sent));
                     }
@@ -178,8 +171,8 @@ fn automation() -> windows::core::Result<IUIAutomation> {
     unsafe {
         let automation: IUIAutomation2 =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        automation.SetConnectionTimeout(250)?;
-        automation.SetTransactionTimeout(250)?;
+        automation.SetConnectionTimeout(2000)?;
+        automation.SetTransactionTimeout(2000)?;
         Ok(automation.into())
     }
 }
@@ -223,25 +216,23 @@ fn describe(element: &IUIAutomationElement) -> String {
     }
 }
 
-fn log_located(
-    id: u64,
-    element: &Result<IUIAutomationElement, &'static str>,
-    refusal: Option<&str>,
-) {
-    let element = element.as_ref().map_or_else(
-        |_| {
+fn log_uia(id: u64, step: &str, element: &Result<IUIAutomationElement, &'static str>) {
+    match element {
+        Ok(element) => debug_log::write(
+            id,
+            format_args!("{step}: UIA ответил; {}", describe(element)),
+        ),
+        Err(reason) => {
             let now = Origin::capture();
-            format!(
-                "элемента нет, сейчас window={:#x} focus={:#x}",
-                now.window,
-                now.focus.unwrap_or(0)
+            debug_log::write(
+                id,
+                format_args!(
+                    "{step}: UIA не ответил, {reason}; сейчас window={:#x} focus={:#x}",
+                    now.window,
+                    now.focus.unwrap_or(0)
+                ),
             )
-        },
-        describe,
-    );
-    match refusal {
-        None => debug_log::write(id, format_args!("Locate: поле захвачено; {element}")),
-        Some(reason) => debug_log::write(id, format_args!("Locate: отказ, {reason}; {element}")),
+        }
     }
 }
 
@@ -333,216 +324,175 @@ fn check(origin: Origin, invalidated: &AtomicBool) -> Result<(), &'static str> {
     }
 }
 
-struct FocusedField {
-    element: IUIAutomationElement,
-    selection: Option<IUIAutomationTextRange>,
+// Отказ только по явному ответу UI Automation. Ошибка запроса вставку не блокирует.
+fn blocked(element: &IUIAutomationElement) -> Option<&'static str> {
+    unsafe {
+        if element
+            .CurrentIsPassword()
+            .is_ok_and(|password| password.as_bool())
+        {
+            return Some("поле пароля");
+        }
+        // Modern Notepad's RichEdit control can corrupt a Unicode input batch
+        // even when SendInput reports success. Leave the phrase in history.
+        if element
+            .CurrentClassName()
+            .is_ok_and(|class| class.to_string() == "RichEditD2DPT")
+        {
+            return Some("RichEditD2DPT");
+        }
+        match element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|value| value.CurrentIsReadOnly())
+        {
+            Ok(read_only) => read_only
+                .as_bool()
+                .then_some("только для чтения (ValuePattern)"),
+            Err(_) => {
+                let value = selection(element)?
+                    .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                    .ok()?;
+                let value = &*value.Anonymous.Anonymous;
+                (value.vt == VT_BOOL && value.Anonymous.boolVal.0 != 0)
+                    .then_some("только для чтения (TextPattern)")
+            }
+        }
+    }
 }
 
-impl FocusedField {
-    fn capture(element: &IUIAutomationElement) -> Result<Self, &'static str> {
-        unsafe {
-            if !element
-                .CurrentHasKeyboardFocus()
-                .map_err(|_| "ошибка HasKeyboardFocus")?
-                .as_bool()
-            {
-                return Err("нет фокуса");
-            }
-            if !element
-                .CurrentIsEnabled()
-                .map_err(|_| "ошибка IsEnabled")?
-                .as_bool()
-            {
-                return Err("disabled");
-            }
-            if element
-                .CurrentIsPassword()
-                .map_err(|_| "ошибка IsPassword")?
-                .as_bool()
-            {
-                return Err("password");
-            }
-            // Modern Notepad's RichEdit control can corrupt a Unicode input batch
-            // even when SendInput reports success. Leave the phrase in history.
-            if element
-                .CurrentClassName()
-                .is_ok_and(|class| class.to_string() == "RichEditD2DPT")
-            {
-                return Err("RichEditD2DPT");
-            }
-
-            let selection = (|| {
-                let pattern: IUIAutomationTextPattern =
-                    element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-                let ranges = pattern.GetSelection().ok()?;
-                (ranges.Length().ok()? == 1).then(|| ranges.GetElement(0).ok())?
-            })();
-            match element
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .and_then(|value| value.CurrentIsReadOnly())
-            {
-                Ok(read_only) if read_only.as_bool() => return Err("read-only (ValuePattern)"),
-                Ok(_) => {}
-                Err(_) => {
-                    const UNKNOWN: &str = "не удалось определить editable";
-                    let value = selection
-                        .as_ref()
-                        .and_then(|range| range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok())
-                        .ok_or(UNKNOWN)?;
-                    let value = &*value.Anonymous.Anonymous;
-                    if value.vt != VT_BOOL {
-                        return Err(UNKNOWN);
-                    }
-                    if value.Anonymous.boolVal.0 != 0 {
-                        return Err("read-only (TextPattern)");
-                    }
-                }
-            }
-            Ok(Self {
-                element: element.clone(),
-                selection,
-            })
-        }
+fn selection(element: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
+    unsafe {
+        let pattern: IUIAutomationTextPattern =
+            element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let ranges = pattern.GetSelection().ok()?;
+        (ranges.Length().ok()? == 1).then(|| ranges.GetElement(0).ok())?
     }
+}
 
-    fn matches(&self, automation: &IUIAutomation, origin: Origin) -> Result<Self, &'static str> {
-        let current = Self::capture(&focused_element(Some(automation), origin)?)?;
-        unsafe {
-            if !automation
-                .CompareElements(&self.element, &current.element)
-                .map_err(|_| "ошибка CompareElements")?
-                .as_bool()
-            {
-                return Err("элемент другой");
-            }
-            let same_selection = match (&self.selection, &current.selection) {
-                (Some(original), Some(current)) => {
-                    [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End]
-                        .into_iter()
-                        .all(|end| original.CompareEndpoints(end, current, end) == Ok(0))
-                }
-                (None, None) => true,
-                _ => false,
-            };
-            if same_selection {
-                Ok(current)
-            } else {
-                Err("selection сдвинулся, появился или исчез")
-            }
+fn is_multiline(element: &IUIAutomationElement) -> bool {
+    unsafe {
+        let aria = element.CurrentAriaProperties().ok();
+        if let Some(multiline) = aria.as_ref().and_then(|properties| {
+            properties
+                .to_string()
+                .split(';')
+                .find_map(|property| match property {
+                    "multiline=true" => Some(true),
+                    "multiline=false" => Some(false),
+                    _ => None,
+                })
+        }) {
+            return multiline;
         }
+        element.CurrentControlType() == Ok(UIA_DocumentControlTypeId)
+            && selection(element).is_some()
     }
+}
 
-    fn is_multiline(&self) -> bool {
-        unsafe {
-            let aria = self.element.CurrentAriaProperties().ok();
-            if let Some(multiline) = aria.as_ref().and_then(|properties| {
-                properties
-                    .to_string()
-                    .split(';')
-                    .find_map(|property| match property {
-                        "multiline=true" => Some(true),
-                        "multiline=false" => Some(false),
-                        _ => None,
-                    })
-            }) {
-                return multiline;
-            }
-            self.selection.is_some()
-                && self.element.CurrentControlType() == Ok(UIA_DocumentControlTypeId)
-        }
+// Уровень целостности процесса. None, если Windows его не отдала.
+fn integrity_level(process: HANDLE) -> Option<u32> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        // u64 даёт выравнивание TOKEN_MANDATORY_LABEL; метка с SID помещается с запасом.
+        let mut buffer = [0_u64; 16];
+        let mut length = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(&buffer) as u32,
+            &mut length,
+        );
+        let _ = CloseHandle(token);
+        read.ok()?;
+        let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        Some(*GetSidSubAuthority(sid, u32::from(count.checked_sub(1)?)))
+    }
+}
+
+// UIPI молча отбрасывает ввод в процесс с уровнем выше нашего: SendInput об этом не сообщает.
+fn elevated(window: usize) -> bool {
+    unsafe {
+        let mut process_id = 0;
+        GetWindowThreadProcessId(HWND(window as _), Some(&mut process_id));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) else {
+            return false;
+        };
+        let target = integrity_level(process);
+        let _ = CloseHandle(process);
+        target
+            .zip(integrity_level(GetCurrentProcess()))
+            .is_some_and(|(target, own)| target > own)
     }
 }
 
 fn deliver(
     id: u64,
-    automation: &IUIAutomation,
-    target: &FocusedField,
+    automation: Option<&IUIAutomation>,
+    original: Option<&IUIAutomationElement>,
     origin: Origin,
     invalidated: &AtomicBool,
-    chord_pressed: &AtomicBool,
     text: &str,
 ) -> bool {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let contains_line_break = text.contains('\n');
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    let input_blocked =
-        || chord_pressed.load(Ordering::Acquire) || !modifiers_down(contains_line_break).is_empty();
     let refuse = |reason: fmt::Arguments<'_>| {
         debug_log::write(id, format_args!("Deliver: отказ, {reason}"));
         false
     };
-    loop {
-        if let Err(reason) = check(origin, invalidated) {
-            return refuse(format_args!("{reason}"));
-        }
-        if input_blocked() {
-            // A modifier may briefly remain active after the recording ends.
-            // Keep the completed phrase in history if it stays down.
-            if Instant::now() >= deadline {
-                return refuse(format_args!(
-                    "таймаут модификаторов: сочетание={} клавиши={:?}",
-                    chord_pressed.load(Ordering::Acquire),
-                    modifiers_down(contains_line_break)
-                ));
-            }
-            thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-
-        let current = match target.matches(automation, origin) {
-            Ok(current) => current,
-            Err(reason) => {
-                if debug_log::enabled() {
-                    let focused = unsafe { automation.GetFocusedElement() }.map_or_else(
-                        |_| "элемент не получен".into(),
-                        |element| describe(&element),
-                    );
-                    debug_log::write(id, format_args!("Deliver: сейчас в фокусе {focused}"));
-                }
-                return refuse(format_args!("target.matches: {reason}"));
-            }
-        };
-        if !safe_to_type(&text, !contains_line_break || current.is_multiline()) {
-            return refuse(format_args!(
-                "safe_to_type=false, переносы строк: {contains_line_break}"
-            ));
-        }
-        if let Err(reason) = check(origin, invalidated) {
-            return refuse(format_args!("{reason}"));
-        }
-        if input_blocked() {
-            continue;
-        }
-        // A partial SendInput may already have reached the editor. Never replay it.
-        let (accepted, total) = send_text_counted(&text);
-        debug_log::write(
-            id,
-            format_args!("Deliver: send_text принял {accepted} из {total} событий"),
-        );
-        return accepted == total;
+    if let Err(reason) = check(origin, invalidated) {
+        return refuse(format_args!("{reason}"));
     }
+    let current = focused_element(automation, origin);
+    if debug_log::enabled() {
+        log_uia(id, "Deliver", &current);
+    }
+    let current = current.ok();
+    if let (Some(automation), Some(original), Some(current)) = (automation, original, &current) {
+        match unsafe { automation.CompareElements(original, current) } {
+            Ok(same) if !same.as_bool() => return refuse(format_args!("элемент другой")),
+            Ok(_) => {}
+            Err(_) => debug_log::write(id, format_args!("Deliver: UIA не сравнил элементы")),
+        }
+    }
+    if let Some(reason) = [original, current.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(blocked)
+    {
+        return refuse(format_args!("{reason}"));
+    }
+    if elevated(origin.window) {
+        return refuse(format_args!("окно с повышенными правами"));
+    }
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    // Без ответа UIA поле считается однострочным: Enter может отправить форму.
+    let multiline = text.contains('\n') && current.as_ref().or(original).is_some_and(is_multiline);
+    let text = safe_to_type(&text, multiline);
+    if let Err(reason) = check(origin, invalidated) {
+        return refuse(format_args!("{reason}"));
+    }
+    // A partial SendInput may already have reached the editor. Never replay it.
+    let sent = send_text(&text);
+    debug_log::write(
+        id,
+        format_args!(
+            "Deliver: send_text принял {} из {} событий, отпущены модификаторы {:?}",
+            sent.accepted, sent.total, sent.released
+        ),
+    );
+    sent.accepted == sent.total
 }
 
-fn modifiers_down(contains_line_break: bool) -> Vec<&'static str> {
-    // Unicode packets carry the character itself. Only the Enter key used for
-    // line breaks can be reinterpreted by the target while Shift is active.
-    [
-        (VK_MENU, "Alt"),
-        (VK_CONTROL, "Ctrl"),
-        (VK_LWIN, "LWin"),
-        (VK_RWIN, "RWin"),
-    ]
-    .into_iter()
-    .chain(contains_line_break.then_some((VK_SHIFT, "Shift")))
-    .filter(|(key, _)| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
-    .map(|(_, name)| name)
-    .collect()
-}
-
-fn safe_to_type(text: &str, multiline: bool) -> bool {
-    // Enter can submit a form. Other control characters can move focus or edit text.
+// Enter can submit a form. Other control characters can move focus or edit text.
+fn safe_to_type(text: &str, multiline: bool) -> String {
     text.chars()
-        .all(|ch| !ch.is_control() || (ch == '\n' && multiline))
+        .filter_map(|ch| match ch {
+            '\n' if multiline => Some('\n'),
+            '\n' => Some(' '),
+            ch => (!ch.is_control()).then_some(ch),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -550,11 +500,13 @@ mod tests {
     use super::safe_to_type;
 
     #[test]
-    fn only_allows_line_breaks_in_multiline_fields() {
-        assert!(safe_to_type("Привет, GitHub 🚀", false));
-        assert!(safe_to_type("Первая строка\nВторая строка", true));
-        assert!(!safe_to_type("Первая строка\nВторая строка", false));
-        assert!(!safe_to_type("Смена\tполя", true));
-        assert!(!safe_to_type("NUL\0", true));
+    fn flattens_line_breaks_outside_multiline_fields_and_drops_control_characters() {
+        assert_eq!(
+            safe_to_type("Привет, GitHub 🚀", false),
+            "Привет, GitHub 🚀"
+        );
+        assert_eq!(safe_to_type("Первая\nВторая", true), "Первая\nВторая");
+        assert_eq!(safe_to_type("Первая\nВторая", false), "Первая Вторая");
+        assert_eq!(safe_to_type("Смена\tполя\0", true), "Сменаполя");
     }
 }
