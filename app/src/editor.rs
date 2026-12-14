@@ -18,7 +18,7 @@ use windows::{
     },
     core::BOOL,
 };
-use windows_stand::target::send_text;
+use windows_shared::target::send_text;
 
 #[derive(Clone, Copy)]
 pub struct Origin {

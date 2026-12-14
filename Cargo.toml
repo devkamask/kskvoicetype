@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "windows-stand"]
+members = ["app", "windows-shared"]
 default-members = ["."]
 exclude = [".local/tinyasr"]
 resolver = "3"

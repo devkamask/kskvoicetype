@@ -130,7 +130,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-stand"
+name = "windows-shared"
 version = "0.1.0"
 dependencies = [
  "windows",

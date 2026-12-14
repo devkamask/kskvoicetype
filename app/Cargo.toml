@@ -7,7 +7,7 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 asr-wav = { path = ".." }
-windows-stand = { path = "../windows-stand" }
+windows-shared = { path = "../windows-shared" }
 windows = { version = "0.62.2", features = [
     "Win32_System_SystemInformation",
     "Win32_UI_Controls",
